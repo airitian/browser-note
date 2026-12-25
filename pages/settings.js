@@ -298,16 +298,23 @@ $('saveSettings').onclick = async () => {
   await saveSettings(s);
   // 配好密钥立即从云端拉取一次（只拉不推——此刻本地可能还是空的，推送会按
   // 「本地权威覆盖」把云端索引打小）。拉取可达（含云端无索引）落 lastPullAt，
-  // 推送闸门由此放行；失败不影响保存，主页面打开时会重试
+  // 推送闸门由此放行；失败不影响保存，主页面打开时会重试。
+  // 2026-12-25 修复：旧版无论拉取是否成功都只弹「已保存」，七牛测试域名
+  // 被回收/换域名时用户完全无从察觉——保存提示必须区分连接是否可用。
+  let pullFailed = false;
   if (s.ak) {
     try {
       const st = await pullSync(s);
       if (st !== 'error') await chrome.storage.local.set({ lastPullAt: Date.now() });
-    } catch (_) { /* 拉取失败不阻塞保存提示 */ }
+      else pullFailed = true;
+    } catch (_) { pullFailed = true; /* 拉取失败不阻塞保存提示 */ }
   }
   const tip = $('saved');
+  tip.textContent = pullFailed ? '已保存，但七牛云连接失败（无法拉取云端数据）' : '已保存';
+  // 只改颜色不碰 display：带 hidden 的元素被作者样式设 display 会整页黑屏
+  tip.style.color = pullFailed ? '#A32D2D' : '';
   tip.hidden = false;
-  setTimeout(() => (tip.hidden = true), 1500);
+  setTimeout(() => (tip.hidden = true), pullFailed ? 6000 : 1500);
   refreshSnapshots();
 };
 

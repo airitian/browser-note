@@ -221,7 +221,12 @@ async function autoPullOnFocus() {
     if (persistTimer) await persist();                // 先落盘，保住本地未保存编辑
     const beforeAt = currentId && notesCache[currentId] ? notesCache[currentId].updatedAt : 0;
     const st = await pullSync(settings);              // LWW：仅覆盖 updatedAt 更新的笔记
-    if (st === 'error') return;                       // 远端不可达：静默，下次切回再试
+    if (st === 'error') {
+      // 拉取失败立即反映到徽标（pullSync 已落连接失败戳）：不再等下一次
+      // 编辑/切换笔记才从戳里读出来。本地优先，仍不打断正在编辑的用户
+      setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
+      return;
+    }
     notesCache = await getNotes();
     renderList($('search').value);
     const cur = currentId && notesCache[currentId];
