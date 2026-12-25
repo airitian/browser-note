@@ -180,7 +180,11 @@ async function renderGithubBackupStatus() {
     : '';
   if (st.ok) {
     box.className = 'snap-status ok';
-    box.textContent = `上次全量备份成功：${when}（${st.trigger === 'daily' ? '每日自动' : '手动'}，`
+    // 开窗/关窗触发与每日首开、手动并列展示：trigger 不落到真实触发源会误导排查
+    const trigText = st.trigger === 'daily' ? '每日自动'
+      : st.trigger === 'open' ? '开窗触发'
+        : st.trigger === 'close' ? '关窗触发' : '手动';
+    box.textContent = `上次全量备份成功：${when}（${trigText}，`
       + `${st.noteCount || 0} 篇 / ${st.assetCount || 0} 张原图，`
       + `${st.committed ? '已提交' : '内容无差异未提交'}）`
       + (st.reason ? '；' + st.reason : '') + skipped

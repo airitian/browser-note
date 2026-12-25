@@ -58,6 +58,16 @@ async function healWindowUrl(winId) {
   } catch (_) { /* 自愈失败不影响窗口已创建 */ }
 }
 
+// 开窗/关窗各触发一次 GitHub 全量备份（2026-12-25 用户要求，与每日首开兜底并存）。
+// 不 await：Git Data 是几十次 API 的长流程，绝不能卡住开窗/关窗动作；
+// ghFetch 连续 fetch 会不断重置 MV3 空闲计时器，SW 通常能撑到流程结束。
+// 若浏览器整体退出把 SW 回收，githubBackupStatus 会停在 running（设置页可见），
+// 下次开窗再推一次补上；模块内单飞守卫让同秒并发触发共享一次执行。
+function triggerWindowBackup(trigger) {
+  try { void runFullBackup({ trigger }).catch(() => {}); }
+  catch (_) { /* 触发失败绝不影响窗口操作 */ }
+}
+
 async function openBigWindow(reset = false) {
   if (reset) await chrome.storage.local.remove(BOUNDS_KEY);
   const bounds = await getBounds();
@@ -72,6 +82,8 @@ async function openBigWindow(reset = false) {
           : { focused: true });
         // 上次更新可能留下 newtab 空壳窗：聚焦的同时顺手修好
         await healWindowUrl(w.id);
+        // 复用已开窗口也算「开窗」：与新建窗口路径对称，同样推一次
+        triggerWindowBackup('open');
         return;
       }
     } catch (_) {
@@ -110,6 +122,8 @@ async function openBigWindow(reset = false) {
       // 读取落点失败不影响窗口已创建
     }
   }
+  // 新窗已创建并自愈完成，此时才算「开窗成功」，再推一次
+  triggerWindowBackup('open');
 }
 
 // 工具栏图标点击 → 打开独立窗口（无 default_popup 时 onClicked 才会触发）
@@ -159,7 +173,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // 避免"关窗丢数据"；模块内单飞守卫让手动/每日同秒触发共享一次执行。
   // 失败一律在 github-backup.js 内写状态且不标日期，下次打开自动重试。
   if (msg.type === 'github-full-backup') {
-    const trigger = msg.trigger === 'daily' ? 'daily' : 'manual';
+    // open/close 与 daily 一样是已知触发源，必须原样传下去：doRunFullBackup
+    // 只对 'daily' 做 UTC 日期去重，其余 trigger 每次都跑一次完整比对流程。
+    // 白名单之外的非法值一律归一 'manual'，不把外部字符串带进备份逻辑
+    const trigger = ['daily', 'open', 'close'].includes(msg.trigger) ? msg.trigger : 'manual';
     runFullBackup({ trigger }).then(
       (r) => { try { sendResponse(r || { ok: false, reason: '后台无结果' }); } catch (_) { /* 页面已关闭 */ } },
       (e) => {
@@ -177,8 +194,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // persist + flushSyncSafe 是否跑完并不可靠（防抖定时器随页面卸载被杀、MV3 SW
 // 可能回收）。所以在 SW 里显式做一次全量推送：await pushAll 跑完再关窗，确保
 // 最后一笔编辑先落到七牛云，避免关窗把未同步数据带走。边界：
-//   ① 关的就是笔记窗自身 → 只清 WINID_KEY，不触发同步（用户主动关，页面
-//      pagehide 已有兜底；且此时笔记窗可能已失效，推完也无处可关）；
+//   ① 关的就是笔记窗自身 → 只清 WINID_KEY，不触发七牛全量同步（用户主动关，
+//      页面 pagehide 已有兜底；且此时笔记窗已失效，推完也无处可关）。
+//      但「关窗推一次 GitHub」在这里触发：这是笔记窗真正关闭的唯一收口点，
+//      用户点 X 与下面 remove(appId) 引起的回调都走这里，天然恰好一次；
 //   ② 还有其他 normal 窗口 → 不动，浏览器还在用；
 //   ③ 无 appWinId / getAll 抛错 → 静默空操作；
 //   ④ pushAll 内部吞掉所有错误（失败只 markPushFail），无论成功失败都继续关窗，
@@ -194,9 +213,11 @@ async function syncThenCloseAppWindow(removedWinId) {
     appId = s[WINID_KEY];
   } catch (_) { return; }
   if (appId == null) return;
-  // 笔记窗自己被关（用户点 X，或后续我们 remove 触发的回调）：清记录，不级联
+  // 笔记窗自己被关（用户点 X，或后续我们 remove 触发的回调）：清记录，不级联。
+  // 同时触发关窗 GitHub 备份：两条关闭路径都收口于此，避免各挂一处导致重复推送
   if (appId === removedWinId) {
     try { await chrome.storage.local.remove(WINID_KEY); } catch (_) {}
+    triggerWindowBackup('close');
     return;
   }
   let windows = [];
@@ -215,6 +236,8 @@ async function syncThenCloseAppWindow(removedWinId) {
     if (settings && settings.ak) await pushAll(settings);
   } catch (_) { /* 同步失败也不阻断关窗 */ }
 
+  // 此处不再重复触发关窗备份：windows.remove(appId) 会再次进入 onRemoved，
+  // 由上面 appId === removedWinId 分支统一收口，恰好一次
   try {
     await chrome.windows.remove(appId);
   } catch (_) { /* 笔记窗可能已被关，或浏览器正在整体退出 */ }
