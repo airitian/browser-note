@@ -4,6 +4,7 @@
 import { getSettings, migrateStoredSettings } from './lib/storage.js';
 import { backupRecent, pushAll, createSnapshot, oneTimeWipe, awaitWipeIfRunning, WIPE_STAMP } from './lib/sync.js';
 import { runFullBackup } from './lib/github-backup.js';
+import { pullMessages, pushMessage, editMessage, deleteMessage, deleteWeek } from './lib/github-messages.js';
 
 const BIG_URL = chrome.runtime.getURL('pages/main.html?mode=window');
 const BOUNDS_KEY = 'windowBounds';
@@ -178,6 +179,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 白名单之外的非法值一律归一 'manual'，不把外部字符串带进备份逻辑
     const trigger = ['daily', 'open', 'close'].includes(msg.trigger) ? msg.trigger : 'manual';
     runFullBackup({ trigger }).then(
+      (r) => { try { sendResponse(r || { ok: false, reason: '后台无结果' }); } catch (_) { /* 页面已关闭 */ } },
+      (e) => {
+        try { sendResponse({ ok: false, reason: '后台异常：' + String((e && e.message) || e) }); }
+        catch (_) { /* 页面已关闭 */ }
+      }
+    );
+    return true;
+  }
+  // GitHub 消息面板（2026-12-25）：拉取 / 发送都在 SW 内执行，页面只发消息。
+  // 与 github-full-backup 同款异步响应通道——sendResponse 前 SW 不会被回收。
+  // 发送走模块内串行队列：两条消息同秒提交不会互相覆盖，也不会被单飞守卫吞掉。
+  if (msg.type === 'github-messages-pull') {
+    pullMessages().then(
+      (r) => { try { sendResponse(r || { ok: false, reason: '后台无结果' }); } catch (_) { /* 页面已关闭 */ } },
+      (e) => {
+        try { sendResponse({ ok: false, reason: '后台异常：' + String((e && e.message) || e) }); }
+        catch (_) { /* 页面已关闭 */ }
+      }
+    );
+    return true;
+  }
+  if (msg.type === 'github-messages-send') {
+    // text 只做类型收口：真正的空值/超长校验在模块里统一做并留痕，
+    // 这里不提前返回，避免面板拿到两套不一致的错误文案
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    pushMessage(text).then(
+      (r) => { try { sendResponse(r || { ok: false, reason: '后台无结果' }); } catch (_) { /* 页面已关闭 */ } },
+      (e) => {
+        try { sendResponse({ ok: false, reason: '后台异常：' + String((e && e.message) || e) }); }
+        catch (_) { /* 页面已关闭 */ }
+      }
+    );
+    return true;
+  }
+  // 编辑 / 删除单条 / 删除整周：参数一律做类型收口，非法值由模块判定并留痕。
+  // week 与 id 只用于在周文件里定位条目，绝不拼进 API 路径（路径由模块按
+  // weekPath() 生成并受 ^\d{4}-W\d{2}$ 约束）。
+  if (msg.type === 'github-messages-edit' || msg.type === 'github-messages-delete'
+    || msg.type === 'github-messages-delete-week') {
+    const week = typeof msg.week === 'string' ? msg.week : '';
+    const id = typeof msg.id === 'string' ? msg.id : '';
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    const run = msg.type === 'github-messages-edit' ? editMessage(week, id, text)
+      : msg.type === 'github-messages-delete' ? deleteMessage(week, id)
+        : deleteWeek(week);
+    run.then(
       (r) => { try { sendResponse(r || { ok: false, reason: '后台无结果' }); } catch (_) { /* 页面已关闭 */ } },
       (e) => {
         try { sendResponse({ ok: false, reason: '后台异常：' + String((e && e.message) || e) }); }

@@ -4,6 +4,11 @@ import {
 import { Editor, sanitizeContent, NOTE_IMG_STYLE } from '../lib/editor.js';
 import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchChangelog, maybeBackup, listSnapshots, rollbackTo, addPendingSnapshot } from '../lib/sync.js';
 import { markGithubPullOk, requestFullBackup } from '../lib/github-backup.js';
+import {
+  readMessagesCache, readMessagesSeenAt, markMessagesSeen, countUnread, flattenWeeks,
+  requestPullMessages, requestPushMessage, requestEditMessage, requestDeleteMessage,
+  requestDeleteWeek, currentAuthor,
+} from '../lib/github-messages.js';
 import { fetchVideoNoteList, loadVideoNoteTitles, fetchVideoNote, renderArticleContent } from '../lib/articles.js';
 import { jsonBlockHtml, codeBlockHtml } from '../lib/codeblock.js';
 
@@ -29,6 +34,9 @@ let currentNote = null;   // 当前笔记的内存副本，避免保存前再发
 let settings = null;
 let notesCache = {};       // 全部笔记的内存副本，作为渲染与保存的权威来源
 let articlesOpen = false;  // 文章面板是否打开（Esc 返回链用）
+let messagesOpen = false;  // 消息面板是否打开（与文章面板互斥，共用同一 z-index）
+let messagesLoading = false; // 拉取在途：防止刷新按钮连点打出多轮 GitHub 请求
+let myAuthor = '未知设备';    // 本机 author（与写入时同源），用于给「我发的」消息换底色
 
 function uid() {
   return 'n_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -244,7 +252,13 @@ async function autoPullOnFocus() {
 window.addEventListener('pagehide', () => { persist().catch(() => {}); flushSyncSafe(); });
 window.addEventListener('blur', () => { windowWasAway = true; });
 window.addEventListener('focus', () => {
-  if (windowWasAway) { windowWasAway = false; void autoPullOnFocus(); }
+  if (windowWasAway) {
+    windowWasAway = false;
+    void autoPullOnFocus();
+    // 消息面板开着时同步刷新：用户切回窗口就是想知道「有没有新消息」。
+    // 不受七牛 ak 闸门影响（消息走 GitHub，与七牛无关），所以单独判断
+    if (messagesOpen) void loadMessages();
+  }
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') {
@@ -253,6 +267,7 @@ document.addEventListener('visibilitychange', () => {
   } else if (windowWasAway) {
     windowWasAway = false;
     void autoPullOnFocus();
+    if (messagesOpen) void loadMessages();
   }
 });
 
@@ -494,6 +509,7 @@ window.addEventListener('keydown', (e) => {
   const reader = $('articleReader');
   if (reader && !reader.hidden) { reader.hidden = true; return; }
   if (articlesOpen) { closeArticles(); return; }
+  if (messagesOpen) { closeMessages(); return; }
   closeLightbox();
 });
 
@@ -712,6 +728,246 @@ async function openArticle(key, fallbackTitle) {
     if (!articlesOpen) return;
     $('articleTitle').textContent = fallbackTitle || '文章';
     content.innerHTML = '<div class="article-empty">打开失败：' + escapeText(e.message || '未知错误') + '</div>';
+  }
+}
+
+// ===== 消息面板（2026-12-25）=====
+// 数据在独立 GitHub 仓库，页面只发消息、Git Data 流程在 SW 内执行（与全量备份同款）。
+// 渲染一律走 textContent：消息与作者名都是远端不可信数据，进 innerHTML 就是 XSS 入口。
+onClick('msgBtn', () => { void openMessages(); });
+onClick('messagesBack', () => closeMessages());
+onClick('messagesRefresh', () => { void loadMessages(); });
+onClick('msgSend', () => { void sendMessage(); });
+
+// 回车发送、Shift+回车换行：与常见 IM 一致；不拦 Esc（Esc 走统一返回链）
+const msgInputEl = $('msgInput');
+if (msgInputEl) {
+  msgInputEl.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    void sendMessage();
+  });
+} else {
+  console.warn('[browser-note] 消息输入框不存在，回车发送不可用');
+}
+
+function setMessagesStatus(text, isFail) {
+  const box = $('messagesStatus');
+  if (!box) return;
+  if (!text) { box.hidden = true; return; }
+  box.hidden = false;
+  box.className = 'messages-status' + (isFail ? ' fail' : '');
+  box.textContent = text;
+}
+
+// 按周分组渲染（周文件模型）：组头带「删除本周」，每条带「编辑 / 删除」。
+// items 已按时间倒序，Map 按首次出现顺序插入，所以周也是新→旧。
+function renderMessages(items) {
+  const list = $('messageList');
+  if (!list) return;
+  list.textContent = '';
+  const arr = Array.isArray(items) ? items : [];
+  if (!arr.length) {
+    const empty = document.createElement('div');
+    empty.className = 'message-empty';
+    empty.textContent = '暂无消息。在下方输入并发送，或点右上角「⟳ 刷新」重新拉取。';
+    list.appendChild(empty);
+    return;
+  }
+  const groups = new Map();
+  for (const it of arr) {
+    const w = it.week || '(未知周)';
+    if (!groups.has(w)) groups.set(w, []);
+    groups.get(w).push(it);
+  }
+  for (const [week, rows] of groups) {
+    const head = document.createElement('div');
+    head.className = 'message-week-head';
+    const title = document.createElement('span');
+    title.className = 'message-week-title';
+    title.textContent = week + ' · ' + rows.length + ' 条';
+    const del = document.createElement('button');
+    del.className = 'message-week-del';
+    del.textContent = '删除本周';
+    del.title = '从 GitHub 仓库删除 ' + week + '.json，该周全部消息都会消失';
+    del.onclick = () => { void deleteWeekConfirm(week, rows.length); };
+    head.append(title, del);
+    list.appendChild(head);
+    for (const it of rows) list.appendChild(buildMessageRow(it));
+  }
+}
+
+function buildMessageRow(it) {
+  const row = document.createElement('div');
+  row.className = 'message-item' + (it.author === myAuthor ? ' mine' : '');
+  const text = document.createElement('div');
+  text.className = 'message-text';
+  text.textContent = it.text;
+  const meta = document.createElement('div');
+  meta.className = 'message-meta';
+  const info = document.createElement('span');
+  info.textContent = it.author + ' · ' + fmtTime(it.createdAt)
+    + (it.updatedAt && it.updatedAt > it.createdAt ? '（已编辑）' : '');
+  const actions = document.createElement('span');
+  actions.className = 'message-actions';
+  const editBtn = document.createElement('button');
+  editBtn.textContent = '编辑';
+  editBtn.onclick = () => startEdit(row, it);
+  const delBtn = document.createElement('button');
+  delBtn.textContent = '删除';
+  delBtn.onclick = () => { void deleteMessageConfirm(it); };
+  actions.append(editBtn, delBtn);
+  meta.append(info, actions);
+  row.append(text, meta);
+  return row;
+}
+
+// 行内编辑：文本换成 textarea + 保存/取消。保存立即提交到 GitHub；
+// 失败时保留 textarea 内容与按钮可用，用户不用重打一遍。
+function startEdit(row, it) {
+  row.textContent = '';
+  const ta = document.createElement('textarea');
+  ta.className = 'message-edit';
+  ta.rows = 3;
+  ta.maxLength = 2000;
+  ta.value = it.text;
+  const bar = document.createElement('div');
+  bar.className = 'message-actions';
+  const save = document.createElement('button');
+  save.textContent = '保存';
+  const cancel = document.createElement('button');
+  cancel.textContent = '取消';
+  const hint = document.createElement('span');
+  hint.className = 'message-edit-hint';
+  save.onclick = async () => {
+    const next = ta.value.trim();
+    if (!next) { hint.textContent = '内容不能为空'; return; }
+    if (next === it.text) { await reloadMessagesView(); return; }
+    save.disabled = true;
+    cancel.disabled = true;
+    hint.textContent = '正在保存到 GitHub…';
+    const r = await requestEditMessage(it.week, it.id, next);
+    if (r && r.ok) {
+      setMessagesStatus(r.reason || '已保存', false);
+      if (messagesOpen) renderMessages(r.items || []);
+    } else {
+      hint.textContent = '保存失败：' + ((r && r.reason) || '未知原因');
+      save.disabled = false;
+      cancel.disabled = false;
+    }
+  };
+  cancel.onclick = () => { void reloadMessagesView(); };
+  bar.append(save, cancel, hint);
+  row.append(ta, bar);
+  ta.focus();
+}
+
+// 从本地缓存重绘（取消编辑、删除后回退视图都用它，不额外打 GitHub）
+async function reloadMessagesView() {
+  try {
+    const cache = await readMessagesCache();
+    if (messagesOpen) renderMessages(flattenWeeks(cache.weeks));
+  } catch (_) { /* 缓存读失败：保持当前视图 */ }
+}
+
+async function deleteMessageConfirm(it) {
+  if (!confirm('删除这条消息？\n\n· 会立即向 GitHub 仓库提交删除\n· 其他设备下次拉取后同步消失')) return;
+  setMessagesStatus('正在删除…', false);
+  const r = await requestDeleteMessage(it.week, it.id);
+  if (r && r.ok) {
+    if (messagesOpen) renderMessages(r.items || []);
+    setMessagesStatus(r.reason || '已删除', false);
+  } else {
+    setMessagesStatus('删除失败：' + ((r && r.reason) || '未知原因'), true);
+  }
+}
+
+async function deleteWeekConfirm(week, count) {
+  if (!confirm(`删除整周文件 ${week}.json？\n\n· 该周 ${count} 条消息全部删除\n· 会立即从 GitHub 仓库移除该文件\n· 其他设备下次拉取后同步消失`)) return;
+  setMessagesStatus('正在删除整周文件…', false);
+  const r = await requestDeleteWeek(week);
+  if (r && r.ok) {
+    if (messagesOpen) renderMessages(r.items || []);
+    setMessagesStatus(r.reason || '已删除整周文件', false);
+  } else {
+    setMessagesStatus('删除失败：' + ((r && r.reason) || '未知原因'), true);
+  }
+}
+
+async function updateMsgBadge() {
+  const badge = $('msgBadge');
+  if (!badge) return;
+  try {
+    const [cache, seenAt] = await Promise.all([readMessagesCache(), readMessagesSeenAt()]);
+    const n = countUnread(flattenWeeks(cache.weeks), seenAt);
+    badge.hidden = n === 0;
+    badge.textContent = n > 99 ? '99+' : String(n);
+  } catch (_) { /* 角标失败不影响主流程 */ }
+}
+
+async function openMessages() {
+  messagesOpen = true;
+  if (articlesOpen) closeArticles(); // 两个面板互斥：共用 z-index 15，叠开会看不清
+  $('menu').hidden = true;
+  $('messagesPane').hidden = false;
+  // 先用本地缓存秒出，再拉远端：网络慢时面板也不会空白
+  try {
+    const cache = await readMessagesCache();
+    if (messagesOpen) renderMessages(flattenWeeks(cache.weeks));
+  } catch (_) { /* 缓存读失败：等下面的拉取结果 */ }
+  await loadMessages();
+  // 打开即视为已读：未读角标在拉取成功后才清，避免拉取失败时误清
+  try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
+  void updateMsgBadge();
+}
+
+function closeMessages() {
+  messagesOpen = false;
+  $('messagesPane').hidden = true;
+}
+
+async function loadMessages() {
+  if (messagesLoading) return;
+  messagesLoading = true;
+  setMessagesStatus('正在从 GitHub 拉取…', false);
+  try {
+    const r = await requestPullMessages();
+    if (!messagesOpen) return; // 加载期间已返回笔记
+    renderMessages((r && r.items) || []);
+    if (r && r.ok) {
+      setMessagesStatus(r.reason || '', false);
+      try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
+      void updateMsgBadge();
+    } else {
+      setMessagesStatus('拉取失败：' + ((r && r.reason) || '未知原因'), true);
+    }
+  } finally {
+    messagesLoading = false;
+  }
+}
+
+async function sendMessage() {
+  const input = $('msgInput');
+  const btn = $('msgSend');
+  if (!input || !btn) return;
+  const text = input.value.trim();
+  if (!text) { setMessagesStatus('消息内容不能为空', true); return; }
+  btn.disabled = true;
+  setMessagesStatus('正在发送到 GitHub…', false);
+  try {
+    const r = await requestPushMessage(text);
+    if (r && r.ok) {
+      input.value = '';
+      if (messagesOpen) renderMessages(r.items || []);
+      setMessagesStatus(r.reason || '发送成功', false);
+      try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
+      void updateMsgBadge();
+    } else {
+      // 失败保留输入框内容：用户不用重打一遍
+      setMessagesStatus('发送失败：' + ((r && r.reason) || '未知原因'), true);
+    }
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -944,4 +1200,10 @@ onNotesChanged((newVal) => {
   const notes = Object.values(notesCache).sort((a, b) => b.updatedAt - a.updatedAt);
   if (notes.length === 0) await newNote();
   else await selectNote(notes[0].id);
+  // 消息面板启动只读本地缓存算未读角标，不主动打 GitHub：开窗已有一次全量备份流程，
+  // 两路 GitHub 请求叠加会白占配额与启动时间；要最新消息时打开面板或点「⟳ 刷新」。
+  try {
+    myAuthor = await currentAuthor();
+    await updateMsgBadge();
+  } catch (_) { /* 角标失败不阻塞启动 */ }
 })();

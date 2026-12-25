@@ -41,6 +41,16 @@
     <div id="ghBackupTip" class="saved-tip" hidden></div>
   </div>
   <div class="settings-card">
+    <h2>GitHub 消息仓库</h2>
+    <p class="hint">消息面板（工具栏对话气泡图标）读写一个<b>独立</b>的 GitHub 仓库：<b>一周一个 JSON 文件</b>（<code>messages/&lt;ISO年&gt;-W&lt;周&gt;.json</code>，按本机时区划分），文件内是一个消息数组；面板里可发送、编辑单条、删除单条、删除整周文件，删除会立即提交并同步到所有设备。<b>令牌复用上方「GitHub 全量备份」的 PAT</b>——该 PAT 必须同时勾选这个仓库的 Contents 读写，否则会 403。公开仓库会让消息内容对外可见。</p>
+    <label>仓库所有者 (Owner)<input id="msgOwner" autocomplete="off" placeholder="留空则沿用备份仓库的 Owner"></label>
+    <label>仓库名 (Repo)<input id="msgRepo" autocomplete="off" placeholder="与备份仓库不同的仓库"></label>
+    <label>分支 (Branch)<input id="msgBranch" autocomplete="off" placeholder="留空用仓库默认分支"></label>
+    <button id="msgSaveConfig">保存消息仓库</button>
+    <div id="msgSavedTip" class="saved-tip" hidden></div>
+    <div id="msgStatus" class="snap-status" hidden></div>
+  </div>
+  <div class="settings-card">
     <h2>实时同步通道</h2>
     <p class="hint">七牛 CDN 对同一路径缓存 1 年且覆盖写不会让缓存失效，因此每次推送会额外写一份<b>全新文件名</b>的全量快照（CDN 从未缓存 → 必然回源）。另一台浏览器拉取时先找这份快照，从而拿到刚推送的内容；通道不可用时自动回退到普通索引通道（可能延迟数分钟）。</p>
     <div id="liveStatus" class="snap-status" hidden></div>

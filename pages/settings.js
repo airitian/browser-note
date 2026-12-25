@@ -5,6 +5,9 @@ import {
   getGithubBackupStatus, markGithubPullOk, requestFullBackup,
 } from '../lib/github-backup.js';
 import { readLiveStatus } from '../lib/live.js';
+import {
+  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, readMessagesStatus,
+} from '../lib/github-messages.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -76,6 +79,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // GitHub 全量备份状态由 SW 写入，开着设置页也能实时看到手动/每日结果
   if (changes.githubBackupStatus) renderGithubBackupStatus();
   if (changes.githubBackup) refreshGithubConfigForm();
+  // 消息面板状态由 SW 写入（拉取/发送都在后台执行），开着设置页也能实时看到结果
+  if (changes.githubMessagesStatus) renderMessagesStatus();
   // 实时通道状态（推送写入 / 拉取命中与否）
   if (changes.liveSyncStatus) renderLiveStatus();
 });
@@ -289,6 +294,8 @@ $('snapNow').onclick = async () => {
   refreshGithubConfigForm();
   renderGithubBackupStatus();
   renderLiveStatus();
+  refreshMessagesForm();
+  renderMessagesStatus();
 })();
 
 $('saveSettings').onclick = async () => {
@@ -426,5 +433,99 @@ $('ghBackupNow').onclick = async () => {
   } finally {
     btn.disabled = false;
     renderGithubBackupStatus();
+  }
+};
+
+// ===== GitHub 消息仓库（2026-12-25）=====
+// 令牌复用上方备份配置，仓库独立：这里只存 owner/repo/branch，走独立 storage key，
+// 绝不并入 settings（上方 saveSettings 是固定五字段整体覆盖）也不并入 githubBackup。
+function showMessagesTip(text, ok = true) {
+  flashGhTip($('msgSavedTip'), text, ok);
+}
+
+async function refreshMessagesForm() {
+  const owner = $('msgOwner');
+  const repo = $('msgRepo');
+  const branch = $('msgBranch');
+  if (!owner || !repo || !branch) return;
+  let cfg;
+  try { cfg = await getMessagesConfig(); } catch (_) { return; }
+  owner.value = cfg.owner || '';
+  repo.value = cfg.repo || '';
+  branch.value = cfg.branch || '';
+}
+
+async function renderMessagesStatus() {
+  const box = $('msgStatus');
+  if (!box) return;
+  let st = null;
+  try { st = await readMessagesStatus(); } catch (_) { /* 存储不可用：展示降级文案 */ }
+  box.hidden = false;
+  if (!st || typeof st.at !== 'number') {
+    box.className = 'snap-status';
+    box.textContent = '消息面板：尚无运行记录。保存仓库后，打开笔记窗口工具栏的消息面板即可收发。';
+    return;
+  }
+  const when = absTime(st.at);
+  const action = st.action === 'send' ? '发送' : '拉取';
+  if (st.ok) {
+    box.className = 'snap-status ok';
+    box.textContent = `上次${action}成功：${when}${st.reason ? '（' + st.reason + '）' : ''}`;
+  } else {
+    box.className = 'snap-status fail';
+    box.textContent = `上次${action}失败：${st.reason || '未知原因'}（${when}）`
+      + (/401|403|令牌/.test(st.reason || '') ? '；请确认 PAT 已勾选该仓库 Contents 读写' : '');
+  }
+}
+
+let msgSaveBusy = false;
+$('msgSaveConfig').onclick = async () => {
+  if (msgSaveBusy) return;
+  const btn = $('msgSaveConfig');
+  const ownerInput = $('msgOwner').value.trim();
+  const repo = $('msgRepo').value.trim();
+  const branchInput = $('msgBranch').value.trim();
+  let backup;
+  try {
+    backup = await getGithubBackupConfig();
+  } catch (e) {
+    showMessagesTip('读取本地配置失败：' + ((e && e.message) || e), false);
+    return;
+  }
+  if (!backup.token) {
+    showMessagesTip('请先在上方保存 GitHub 备份配置（消息仓库复用其 PAT）', false);
+    return;
+  }
+  // Owner 留空 = 沿用备份仓库的 Owner（同账号下少填一个字段）
+  const owner = ownerInput || backup.owner || '';
+  if (!owner || !repo || !/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) {
+    showMessagesTip('Owner / Repo 只能含字母、数字、点、下划线、连字符，且不能为空', false);
+    return;
+  }
+  if (branchInput && !/^[A-Za-z0-9._/-]+$/.test(branchInput)) {
+    showMessagesTip('分支名只能含字母、数字、点、下划线、连字符与斜杠', false);
+    return;
+  }
+  msgSaveBusy = true;
+  btn.disabled = true;
+  try {
+    const check = await validateMessagesRepo(backup.token, owner, repo);
+    await saveMessagesConfig({ owner, repo, branch: branchInput || check.defaultBranch });
+    // 公开仓库不拒绝保存（消息内容由用户自担），但必须把风险摆到台面上
+    showMessagesTip(check.private
+      ? `配置已保存（${check.fullName}，私有仓库）`
+      : `配置已保存，但 ${check.fullName} 是公开仓库：消息内容对外可见`, true);
+  } catch (e) {
+    const kind = e && e.kind;
+    showMessagesTip(kind === 'auth'
+      ? '令牌失效或未授权该仓库（401/403）：请确认 fine-grained PAT 已勾选这个仓库的 Contents 读写'
+      : kind === 'network'
+        ? '校验失败：网络不可达，请稍后重试（配置未保存）'
+        : '校验失败：' + ((e && e.message) || e), false);
+  } finally {
+    msgSaveBusy = false;
+    btn.disabled = false;
+    refreshMessagesForm();
+    renderMessagesStatus();
   }
 };

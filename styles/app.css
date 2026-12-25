@@ -453,3 +453,156 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   background: #A32D2D;
 }
 .snap-row button:disabled { background: #B4B2A9; cursor: default; }
+
+/* ===== 消息面板（2026-12-25）=====
+   与 .articles-pane 同款覆盖层：absolute inset:0 + z-index 15，只盖编辑区、
+   不盖侧栏，因此切到消息时仍可点笔记项切回。两个面板互斥打开（main.js 保证），
+   共用同一 z-index 不会叠出两层。 */
+.messages-pane {
+  position: absolute;
+  inset: 0;
+  background: #FFFFFF;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.messages-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 0.5px solid #E2E0DA;
+  flex: none;
+}
+.messages-title { font-size: 15px; font-weight: 600; flex: 1; }
+.messages-status {
+  padding: 6px 14px;
+  font-size: 11px;
+  color: #888780;
+  border-bottom: 0.5px solid #F1EFE8;
+  flex: none;
+}
+.messages-status.fail { color: #A32D2D; }
+.message-list { flex: 1; overflow-y: auto; padding: 8px 12px; }
+.message-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 0.5px solid #E8E6DD;
+  margin-bottom: 6px;
+  background: #FBFAF8;
+}
+/* 本机发出的消息换底色：一眼分清「谁说的」，不靠颜色单独承载信息（时间/作者同时在） */
+.message-item.mine { background: #FAECE7; border-color: #F0D5C8; }
+/* 远端消息是不可信文本：white-space: pre-wrap 保留换行，word-break 防长串撑破布局 */
+.message-text { font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
+.message-meta { font-size: 11px; color: #888780; margin-top: 4px; }
+.message-empty {
+  color: #888780;
+  font-size: 12px;
+  padding: 24px 12px;
+  text-align: center;
+  line-height: 1.9;
+}
+.messages-input {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 0.5px solid #E2E0DA;
+  flex: none;
+}
+.messages-input textarea {
+  flex: 1;
+  resize: none;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.6;
+  padding: 6px 8px;
+  border: 0.5px solid #D3D1C7;
+  border-radius: 6px;
+  outline: none;
+}
+.messages-input textarea:focus { border-color: #185FA5; }
+.messages-input .save-btn { align-self: flex-end; white-space: nowrap; }
+/* 工具栏消息按钮：与 code-btn 同款纯图标（600px 小窗已无横向余量） */
+.msg-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  padding: 5px;
+  color: #185FA5;
+  border-color: #185FA5;
+}
+.msg-badge {
+  position: absolute;
+  top: -5px;
+  right: -6px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: #D85A30;
+  color: #fff;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* 周文件分组头（每周一个 JSON 文件，组头即「删除整周文件」入口） */
+.message-week-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px 4px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: #888780;
+}
+.message-week-head:first-child { margin-top: 0; }
+.message-week-title { flex: 1; font-weight: 500; }
+.message-week-del {
+  border: 0.5px solid #E2E0DA;
+  background: #fff;
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: #A32D2D;
+  cursor: pointer;
+}
+.message-week-del:hover { background: #FBEAEA; border-color: #D85A30; }
+/* 覆盖前面的 .message-meta：作者/时间在左，编辑/删除在右 */
+.message-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.message-actions { display: inline-flex; align-items: center; gap: 6px; }
+.message-actions button {
+  border: 0.5px solid #E2E0DA;
+  background: #fff;
+  border-radius: 4px;
+  padding: 1px 7px;
+  font-size: 11px;
+  color: #5F5E5A;
+  cursor: pointer;
+}
+.message-actions button:hover { background: #F1EFE8; }
+.message-actions button:disabled { color: #B4B2A9; cursor: default; }
+.message-edit {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.6;
+  padding: 6px 8px;
+  border: 0.5px solid #D3D1C7;
+  border-radius: 6px;
+  outline: none;
+  margin-bottom: 6px;
+}
+.message-edit:focus { border-color: #185FA5; }
+.message-edit-hint { font-size: 11px; color: #888780; }
