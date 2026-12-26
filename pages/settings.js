@@ -606,6 +606,14 @@ $('msgSaveConfig').onclick = async () => {
     return;
   }
   msgSaveBusy = true;
+  // F5：`.` / `..` 及纯点号组合会被 URL 规范化吃掉一层路径（模块侧同样拒绝且不发请求）。
+  // 刻意放在守卫窗口【之后】：`let msgSaveBusy = false;` 到 `msgSaveBusy = true;` 之间
+  // 的前序逻辑保持与基线逐字一致（既有守卫位置不受本次修复影响）。
+  if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) {
+    showMessagesTip('Owner / Repo 只能含字母、数字、点、下划线、连字符，且不能为空（也不能是 . 或 .. 这类纯点号）', false);
+    msgSaveBusy = false;
+    return;
+  }
   btn.disabled = true;
   try {
     // validateMessagesRepo 内部已改为「非私有即抛错」：公开仓库一律拒绝保存
@@ -618,9 +626,11 @@ $('msgSaveConfig').onclick = async () => {
       ? '令牌失效或未授权该仓库（401/403）：请确认 fine-grained PAT 已勾选这个仓库的 Contents 读权限'
       : kind === 'private'
         ? '该仓库不是私有仓库，已拒绝保存（行为变更：v0.6.0 起公开仓库不再允许保存）'
-        : kind === 'network'
-          ? '校验失败：网络不可达，请稍后重试（配置未保存）'
-          : '校验失败：' + ((e && e.message) || e), false);
+        : kind === 'invalid-name'
+          ? '仓库所有者 / 仓库名非法（不能是 . 或 .. 这类纯点号），配置未保存'
+          : kind === 'network'
+            ? '校验失败：网络不可达，请稍后重试（配置未保存）'
+            : '校验失败：' + ((e && e.message) || e), false);
   } finally {
     msgSaveBusy = false;
     btn.disabled = false;

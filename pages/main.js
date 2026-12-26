@@ -821,15 +821,24 @@ async function doPullInbox({ extraDates = [] } = {}) {
       }
     }
 
-    // ④ 更正标记：只插入「已被更正」行，不删改用户编辑过的内容
-    if (r.supersededIds && r.supersededIds.length) {
-      const marked = markSupersededInHtml(html, r.supersededIds);
+    // ④ 追加：一次批量拼好，不逐条触发同步
+    if (r.items.length) html = appendBlocksToHtml(html, r.items.map((it) => buildMessageBlockHtml(it)));
+
+    // ⑤ 更正标记：**必须在追加之后**，且用**全部已知关系**（本批 + 历史持久化的
+    //    supersededMap），否则同批到达的旧块还不在 html 里、new→old 顺序下 old 后到
+    //    时该批又已不在 fresh 里，两种顺序都会永久漏标。
+    //    - 只在标记行后插入「⚠️已被更正」行，绝不删除或改写用户编辑过的内容；
+    //    - 旧块已被用户删除（id 在 deletedIds）→ 跳过；
+    //    - markSupersededInHtml 幂等：已标记过的不重复插入。
+    const relationMap = r.supersededMap || {};
+    const deletedSet = new Set(nextState.deletedIds);
+    const idsToMark = Object.keys(relationMap).filter((id) => !deletedSet.has(id));
+    if (idsToMark.length) {
+      const marked = markSupersededInHtml(html, idsToMark);
       html = marked.html;
       if (marked.marked.length) warnings.push('已为 ' + marked.marked.length + ' 条旧消息加上「已被更正」标记');
     }
-
-    // ⑤ 追加：一次批量拼好，不逐条触发同步
-    if (r.items.length) html = appendBlocksToHtml(html, r.items.map((it) => buildMessageBlockHtml(it)));
+    nextState.supersededMap = relationMap;
 
     // ⑥ 先让编辑区与新内容对齐（此后用户继续输入只会叠加在新内容之上，不会被整表写抹掉）
     const isCurrent = currentId === note.id;
