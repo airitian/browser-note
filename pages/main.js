@@ -5,10 +5,12 @@ import { Editor, sanitizeContent, NOTE_IMG_STYLE } from '../lib/editor.js';
 import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchChangelog, maybeBackup, listSnapshots, rollbackTo, addPendingSnapshot } from '../lib/sync.js';
 import { markGithubPullOk, requestFullBackup } from '../lib/github-backup.js';
 import {
-  readMessagesCache, readMessagesSeenAt, markMessagesSeen, countUnread, flattenWeeks,
-  requestPullMessages, requestPushMessage, requestEditMessage, requestDeleteMessage,
-  requestDeleteWeek, currentAuthor,
-} from '../lib/github-messages.js';
+  getMessagesConfig, readInboxState, writeInboxState, readInboxTitles, writeInboxTitles,
+  pullInboxMessages, buildMessageBlockHtml, appendBlocksToHtml, scanTombstones,
+  markSupersededInHtml, acquirePullLock, releasePullLock, cleanupLegacyKeys,
+  restoreDeletedIds, resetInboxState, localDateKey, INBOX_NOTE_TITLE,
+  captureSelectionOffsets, restoreSelectionOffsets, toggleKeepAtCursor, archiveInboxHtml,
+} from '../lib/messages.js';
 import { fetchVideoNoteList, loadVideoNoteTitles, fetchVideoNote, renderArticleContent } from '../lib/articles.js';
 import { jsonBlockHtml, codeBlockHtml } from '../lib/codeblock.js';
 
@@ -34,9 +36,6 @@ let currentNote = null;   // 当前笔记的内存副本，避免保存前再发
 let settings = null;
 let notesCache = {};       // 全部笔记的内存副本，作为渲染与保存的权威来源
 let articlesOpen = false;  // 文章面板是否打开（Esc 返回链用）
-let messagesOpen = false;  // 消息面板是否打开（与文章面板互斥，共用同一 z-index）
-let messagesLoading = false; // 拉取在途：防止刷新按钮连点打出多轮 GitHub 请求
-let myAuthor = '未知设备';    // 本机 author（与写入时同源），用于给「我发的」消息换底色
 
 function uid() {
   return 'n_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -255,9 +254,6 @@ window.addEventListener('focus', () => {
   if (windowWasAway) {
     windowWasAway = false;
     void autoPullOnFocus();
-    // 消息面板开着时同步刷新：用户切回窗口就是想知道「有没有新消息」。
-    // 不受七牛 ak 闸门影响（消息走 GitHub，与七牛无关），所以单独判断
-    if (messagesOpen) void loadMessages();
   }
 });
 document.addEventListener('visibilitychange', () => {
@@ -267,7 +263,6 @@ document.addEventListener('visibilitychange', () => {
   } else if (windowWasAway) {
     windowWasAway = false;
     void autoPullOnFocus();
-    if (messagesOpen) void loadMessages();
   }
 });
 
@@ -460,7 +455,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.5.31';
+document.title = '浏览器笔记 v0.6.0';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -509,7 +504,6 @@ window.addEventListener('keydown', (e) => {
   const reader = $('articleReader');
   if (reader && !reader.hidden) { reader.hidden = true; return; }
   if (articlesOpen) { closeArticles(); return; }
-  if (messagesOpen) { closeMessages(); return; }
   closeLightbox();
 });
 
@@ -731,245 +725,311 @@ async function openArticle(key, fallbackTitle) {
   }
 }
 
-// ===== 消息面板（2026-12-25）=====
-// 数据在独立 GitHub 仓库，页面只发消息、Git Data 流程在 SW 内执行（与全量备份同款）。
-// 渲染一律走 textContent：消息与作者名都是远端不可信数据，进 innerHTML 就是 XSS 入口。
-onClick('msgBtn', () => { void openMessages(); });
-onClick('messagesBack', () => closeMessages());
-onClick('messagesRefresh', () => { void loadMessages(); });
-onClick('msgSend', () => { void sendMessage(); });
+// ===== 消息箱（v0.6.0）=====
+// 只读拉取 GitHub 私有仓库（默认 airitian/muse-messages）→ 累加进专用笔记「📥 消息箱」。
+// 追加**必须**在页面侧串行执行：persist() 是整表写、notesCache 是权威副本，service worker
+// 追加会被用户停输后的整表写覆盖抹掉（且 id 已记录 → 永久丢失）。固定顺序：
+//   await persist() → 追加新块 → 写 storage → editor.load() + 恢复光标/选区。
+// 源头仓库只读：本模块只发 GET，扩展永不写 muse-messages。
 
-// 回车发送、Shift+回车换行：与常见 IM 一致；不拦 Esc（Esc 走统一返回链）
-const msgInputEl = $('msgInput');
-if (msgInputEl) {
-  msgInputEl.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
-    e.preventDefault();
-    void sendMessage();
-  });
-} else {
-  console.warn('[browser-note] 消息输入框不存在，回车发送不可用');
+function showMsgTip(text, isFail) {
+  const tip = $('msgTip');
+  if (!tip) return;
+  if (!text) { tip.hidden = true; return; }
+  tip.textContent = text;
+  tip.className = 'msg-tip' + (isFail ? ' fail' : '');
+  tip.hidden = false;
+  clearTimeout(showMsgTip._t);
+  showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
 }
 
-function setMessagesStatus(text, isFail) {
-  const box = $('messagesStatus');
-  if (!box) return;
-  if (!text) { box.hidden = true; return; }
-  box.hidden = false;
-  box.className = 'messages-status' + (isFail ? ' fail' : '');
-  box.textContent = text;
+// 按钮 title 承载「上次拉取时间 / 本次新增 N 条 / 上次失败原因」（工具栏无余量放文字）
+async function refreshInboxButton(extra) {
+  const btn = $('msgBtn');
+  if (!btn) return;
+  let st;
+  try { st = await readInboxState(); } catch (_) { return; }
+  const parts = ['拉取消息：只读拉取 GitHub 私有仓库，累加进「' + INBOX_NOTE_TITLE + '」笔记'];
+  parts.push(st.lastPullAt ? '上次拉取：' + fmtTime(st.lastPullAt) : '尚未拉取过');
+  if (extra && typeof extra.added === 'number') parts.push('本次新增 ' + extra.added + ' 条');
+  if (st.lastPullError) parts.push('上次失败：' + st.lastPullError);
+  btn.title = parts.join('\n');
 }
 
-// 按周分组渲染（周文件模型）：组头带「删除本周」，每条带「编辑 / 删除」。
-// items 已按时间倒序，Map 按首次出现顺序插入，所以周也是新→旧。
-function renderMessages(items) {
-  const list = $('messageList');
-  if (!list) return;
-  list.textContent = '';
-  const arr = Array.isArray(items) ? items : [];
-  if (!arr.length) {
-    const empty = document.createElement('div');
-    empty.className = 'message-empty';
-    empty.textContent = '暂无消息。在下方输入并发送，或点右上角「⟳ 刷新」重新拉取。';
-    list.appendChild(empty);
+function createInboxNote() {
+  const now = Date.now();
+  const note = { id: uid(), title: INBOX_NOTE_TITLE, content: '', createdAt: now, updatedAt: now, deleted: false };
+  notesCache[note.id] = note;
+  return note;
+}
+
+// 单飞：重复点击共享同一次执行，绝不重复累加；跨窗口另有 storage 锁兜底
+let inboxPullInFlight = null;
+function pullInbox(opts = {}) {
+  if (inboxPullInFlight) return inboxPullInFlight;
+  inboxPullInFlight = doPullInbox(opts).finally(() => { inboxPullInFlight = null; });
+  return inboxPullInFlight;
+}
+
+async function doPullInbox({ extraDates = [] } = {}) {
+  const btn = $('msgBtn');
+  if (btn) btn.disabled = true;
+  let lockId = null;
+  try {
+    lockId = await acquirePullLock();
+    if (!lockId) {
+      showMsgTip('另一个窗口正在拉取消息，本次已跳过');
+      return { ok: false, skipped: true, reason: '另一个窗口正在拉取' };
+    }
+    // ① 先把用户未保存输入落盘（禁止静默吞输入）
+    await persist();
+    const r = await pullInboxMessages({ extraDates });
+    if (!r.ok) {
+      // 失败：笔记保持原样，只记录错误原因
+      try {
+        const st = r.state || await readInboxState();
+        await writeInboxState({ ...st, lastPullError: r.reason || '拉取失败' });
+      } catch (_) { /* 状态写失败不影响笔记内容 */ }
+      showMsgTip(r.reason || '拉取失败', true);
+      await refreshInboxButton();
+      return r;
+    }
+    // ①b 网络往返期间用户可能又输入了：追加前再落一次盘，之后全程同步计算，
+    //     直到 editor.load() 之前没有任何 await —— 用户输入不可能被吞。
+    await persist();
+
+    const state = r.state;
+    const titles = r.titles || {};
+    const warnings = [...(r.warnings || [])];
+
+    // ② 专用笔记：noteId 失效（笔记被整篇删除）→ 重建，pulledIds 保留（旧消息不重复灌入）
+    let note = state.noteId ? notesCache[state.noteId] : null;
+    let rebuilt = false;
+    if (!note || note.deleted) { note = createInboxNote(); rebuilt = true; }
+
+    const prevContent = note.content || '';
+    let html = prevContent;
+    let nextState = { ...state, pulledIds: [...state.pulledIds], deletedIds: [...state.deletedIds] };
+
+    // ③ 墓碑扫描（两道闸在 scanTombstones 内：标记行全无 / 内容仍在 → 不入墓碑）
+    if (!rebuilt) {
+      const tomb = scanTombstones(html, nextState, titles);
+      nextState = tomb.state;
+      if (tomb.gate === 'no-markers') warnings.push(tomb.warning);
+      else if (tomb.moved.length) {
+        warnings.push('检测到 ' + tomb.moved.length + ' 条消息已被整块删除，已记为「已删」（不会复活）');
+      }
+    }
+
+    // ④ 更正标记：只插入「已被更正」行，不删改用户编辑过的内容
+    if (r.supersededIds && r.supersededIds.length) {
+      const marked = markSupersededInHtml(html, r.supersededIds);
+      html = marked.html;
+      if (marked.marked.length) warnings.push('已为 ' + marked.marked.length + ' 条旧消息加上「已被更正」标记');
+    }
+
+    // ⑤ 追加：一次批量拼好，不逐条触发同步
+    if (r.items.length) html = appendBlocksToHtml(html, r.items.map((it) => buildMessageBlockHtml(it)));
+
+    // ⑥ 先让编辑区与新内容对齐（此后用户继续输入只会叠加在新内容之上，不会被整表写抹掉）
+    const isCurrent = currentId === note.id;
+    const sel = isCurrent ? captureSelectionOffsets(editor.el) : null;
+    note.content = html;
+    note.updatedAt = Date.now();
+    if (isCurrent) {
+      currentNote = note;
+      editor.load(html);
+      if (sel) restoreSelectionOffsets(editor.el, sel);
+    }
+
+    // ⑦ 写 notes（失败 → 回滚且绝不记 pulledIds，避免消息永久丢失 / 半追加）
+    const snapshot = { ...notesCache, [note.id]: note };
+    try {
+      await chrome.storage.local.set({ notes: snapshot });
+    } catch (e) {
+      note.content = prevContent;
+      note.updatedAt = Date.now();
+      if (isCurrent) editor.load(prevContent);
+      const reason = '写入本地存储失败（可能是 10MB 配额已满）：' + ((e && e.message) || e)
+        + '；本次消息未写入笔记';
+      showMsgTip(reason, true);
+      try { await writeInboxState({ ...nextState, noteId: note.id, lastPullError: reason }); } catch (_) { /* 忽略 */ }
+      return { ok: false, reason };
+    }
+    notesCache = snapshot;
+
+    // ⑧ 状态 + 块首文本指纹（供墓碑第二道闸使用）
+    nextState.noteId = note.id;
+    for (const it of r.items) {
+      if (!nextState.pulledIds.includes(it.id)) nextState.pulledIds.push(it.id);
+    }
+    nextState.lastPullAt = Date.now();
+    nextState.lastPullError = '';
+    const nextTitles = { ...titles };
+    for (const it of r.items) nextTitles[it.id] = it.headText;
+    try {
+      await writeInboxState(nextState);
+      await writeInboxTitles(nextTitles);
+    } catch (e) {
+      warnings.push('消息已写入笔记，但去重状态保存失败：' + ((e && e.message) || e) + '（下次拉取可能重复累加）');
+    }
+
+    renderList($('search').value);
+    if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
+
+    // ⑨ 提示
+    const parts = [r.items.length ? '新增 ' + r.items.length + ' 条消息' : '没有新消息'];
+    if (rebuilt) parts.push('已重建「' + INBOX_NOTE_TITLE + '」笔记');
+    if (r.sensitive && r.sensitive.length) {
+      const sample = r.sensitive.slice(0, 3).map((s) => s.id + '（' + s.kinds.join('/') + '）').join('、');
+      parts.push('⚠️ ' + r.sensitive.length + ' 条含敏感信息（手机号/密钥）：' + sample
+        + (r.sensitive.length > 3 ? ' 等' : '') + '，请检查后再同步');
+    }
+    for (const w of warnings) parts.push(w);
+    showMsgTip(parts.join('；'), !!(r.sensitive && r.sensitive.length));
+    await refreshInboxButton({ added: r.items.length });
+    return { ok: true, added: r.items.length, noteId: note.id, warnings };
+  } catch (e) {
+    const reason = '拉取消息异常：' + ((e && e.message) || e);
+    showMsgTip(reason, true);
+    return { ok: false, reason };
+  } finally {
+    if (lockId) { try { await releasePullLock(lockId); } catch (_) { /* 忽略 */ } }
+    if (btn) btn.disabled = false;
+  }
+}
+
+onClick('msgBtn', () => { void pullInbox(); });
+onClick('menuPullMessages', () => {
+  $('menu').hidden = true;
+  void pullInbox();
+});
+onClick('menuPullByDate', async () => {
+  $('menu').hidden = true;
+  const raw = prompt('按日期补拉（格式 YYYY-MM-DD，多个日期用逗号或空格分隔，最多 31 天）\n\n'
+    + '· 今天 / 昨天会自动拉取，无需在这里填\n'
+    + '· 只能拉到仓库里仍然存在的消息文件', localDateKey(new Date()));
+  if (!raw) return;
+  const dates = raw.split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
+  const bad = dates.filter((d) => !/^\d{4}-\d{2}-\d{2}$/.test(d));
+  if (bad.length) {
+    showMsgTip('日期格式错误：' + bad.join('、') + '（应为 YYYY-MM-DD）', true);
     return;
   }
-  const groups = new Map();
-  for (const it of arr) {
-    const w = it.week || '(未知周)';
-    if (!groups.has(w)) groups.set(w, []);
-    groups.get(w).push(it);
-  }
-  for (const [week, rows] of groups) {
-    const head = document.createElement('div');
-    head.className = 'message-week-head';
-    const title = document.createElement('span');
-    title.className = 'message-week-title';
-    title.textContent = week + ' · ' + rows.length + ' 条';
-    const del = document.createElement('button');
-    del.className = 'message-week-del';
-    del.textContent = '删除本周';
-    del.title = '从 GitHub 仓库删除 ' + week + '.json，该周全部消息都会消失';
-    del.onclick = () => { void deleteWeekConfirm(week, rows.length); };
-    head.append(title, del);
-    list.appendChild(head);
-    for (const it of rows) list.appendChild(buildMessageRow(it));
-  }
-}
-
-function buildMessageRow(it) {
-  const row = document.createElement('div');
-  row.className = 'message-item' + (it.author === myAuthor ? ' mine' : '');
-  const text = document.createElement('div');
-  text.className = 'message-text';
-  text.textContent = it.text;
-  const meta = document.createElement('div');
-  meta.className = 'message-meta';
-  const info = document.createElement('span');
-  info.textContent = it.author + ' · ' + fmtTime(it.createdAt)
-    + (it.updatedAt && it.updatedAt > it.createdAt ? '（已编辑）' : '');
-  const actions = document.createElement('span');
-  actions.className = 'message-actions';
-  const editBtn = document.createElement('button');
-  editBtn.textContent = '编辑';
-  editBtn.onclick = () => startEdit(row, it);
-  const delBtn = document.createElement('button');
-  delBtn.textContent = '删除';
-  delBtn.onclick = () => { void deleteMessageConfirm(it); };
-  actions.append(editBtn, delBtn);
-  meta.append(info, actions);
-  row.append(text, meta);
-  return row;
-}
-
-// 行内编辑：文本换成 textarea + 保存/取消。保存立即提交到 GitHub；
-// 失败时保留 textarea 内容与按钮可用，用户不用重打一遍。
-function startEdit(row, it) {
-  row.textContent = '';
-  const ta = document.createElement('textarea');
-  ta.className = 'message-edit';
-  ta.rows = 3;
-  ta.maxLength = 2000;
-  ta.value = it.text;
-  const bar = document.createElement('div');
-  bar.className = 'message-actions';
-  const save = document.createElement('button');
-  save.textContent = '保存';
-  const cancel = document.createElement('button');
-  cancel.textContent = '取消';
-  const hint = document.createElement('span');
-  hint.className = 'message-edit-hint';
-  save.onclick = async () => {
-    const next = ta.value.trim();
-    if (!next) { hint.textContent = '内容不能为空'; return; }
-    if (next === it.text) { await reloadMessagesView(); return; }
-    save.disabled = true;
-    cancel.disabled = true;
-    hint.textContent = '正在保存到 GitHub…';
-    const r = await requestEditMessage(it.week, it.id, next);
-    if (r && r.ok) {
-      setMessagesStatus(r.reason || '已保存', false);
-      if (messagesOpen) renderMessages(r.items || []);
-    } else {
-      hint.textContent = '保存失败：' + ((r && r.reason) || '未知原因');
-      save.disabled = false;
-      cancel.disabled = false;
-    }
-  };
-  cancel.onclick = () => { void reloadMessagesView(); };
-  bar.append(save, cancel, hint);
-  row.append(ta, bar);
-  ta.focus();
-}
-
-// 从本地缓存重绘（取消编辑、删除后回退视图都用它，不额外打 GitHub）
-async function reloadMessagesView() {
-  try {
-    const cache = await readMessagesCache();
-    if (messagesOpen) renderMessages(flattenWeeks(cache.weeks));
-  } catch (_) { /* 缓存读失败：保持当前视图 */ }
-}
-
-async function deleteMessageConfirm(it) {
-  if (!confirm('删除这条消息？\n\n· 会立即向 GitHub 仓库提交删除\n· 其他设备下次拉取后同步消失')) return;
-  setMessagesStatus('正在删除…', false);
-  const r = await requestDeleteMessage(it.week, it.id);
-  if (r && r.ok) {
-    if (messagesOpen) renderMessages(r.items || []);
-    setMessagesStatus(r.reason || '已删除', false);
-  } else {
-    setMessagesStatus('删除失败：' + ((r && r.reason) || '未知原因'), true);
-  }
-}
-
-async function deleteWeekConfirm(week, count) {
-  if (!confirm(`删除整周文件 ${week}.json？\n\n· 该周 ${count} 条消息全部删除\n· 会立即从 GitHub 仓库移除该文件\n· 其他设备下次拉取后同步消失`)) return;
-  setMessagesStatus('正在删除整周文件…', false);
-  const r = await requestDeleteWeek(week);
-  if (r && r.ok) {
-    if (messagesOpen) renderMessages(r.items || []);
-    setMessagesStatus(r.reason || '已删除整周文件', false);
-  } else {
-    setMessagesStatus('删除失败：' + ((r && r.reason) || '未知原因'), true);
-  }
-}
-
-async function updateMsgBadge() {
-  const badge = $('msgBadge');
-  if (!badge) return;
-  try {
-    const [cache, seenAt] = await Promise.all([readMessagesCache(), readMessagesSeenAt()]);
-    const n = countUnread(flattenWeeks(cache.weeks), seenAt);
-    badge.hidden = n === 0;
-    badge.textContent = n > 99 ? '99+' : String(n);
-  } catch (_) { /* 角标失败不影响主流程 */ }
-}
-
-async function openMessages() {
-  messagesOpen = true;
-  if (articlesOpen) closeArticles(); // 两个面板互斥：共用 z-index 15，叠开会看不清
+  await pullInbox({ extraDates: dates });
+});
+onClick('menuMarkKeep', () => {
   $('menu').hidden = true;
-  $('messagesPane').hidden = false;
-  // 先用本地缓存秒出，再拉远端：网络慢时面板也不会空白
+  const r = toggleKeepAtCursor(editor.el);
+  if (!r.ok) { showMsgTip(r.reason, true); return; }
+  showMsgTip(r.kept ? '已标记保留（★）：归档时该块会留下' : '已取消保留标记');
+  void persist();
+});
+onClick('menuRestoreDeleted', async () => {
+  $('menu').hidden = true;
+  const ok = confirm('恢复已删消息？\n\n'
+    + '· 只能找回「拉取窗口内」的消息：今天 / 昨天，以及断档自动补拉（最多 7 天）\n'
+    + '· 更早的消息需要用「按日期补拉」指定日期\n'
+    + '· 恢复后下次拉取会把这些消息重新累加进消息箱笔记');
+  if (!ok) return;
   try {
-    const cache = await readMessagesCache();
-    if (messagesOpen) renderMessages(flattenWeeks(cache.weeks));
-  } catch (_) { /* 缓存读失败：等下面的拉取结果 */ }
-  await loadMessages();
-  // 打开即视为已读：未读角标在拉取成功后才清，避免拉取失败时误清
-  try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
-  void updateMsgBadge();
-}
-
-function closeMessages() {
-  messagesOpen = false;
-  $('messagesPane').hidden = true;
-}
-
-async function loadMessages() {
-  if (messagesLoading) return;
-  messagesLoading = true;
-  setMessagesStatus('正在从 GitHub 拉取…', false);
-  try {
-    const r = await requestPullMessages();
-    if (!messagesOpen) return; // 加载期间已返回笔记
-    renderMessages((r && r.items) || []);
-    if (r && r.ok) {
-      setMessagesStatus(r.reason || '', false);
-      try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
-      void updateMsgBadge();
-    } else {
-      setMessagesStatus('拉取失败：' + ((r && r.reason) || '未知原因'), true);
-    }
-  } finally {
-    messagesLoading = false;
+    const r = await restoreDeletedIds();
+    showMsgTip(r.restored
+      ? '已恢复 ' + r.restored + ' 条已删消息，下次拉取会重新累加'
+      : '没有可恢复的已删消息');
+  } catch (e) {
+    showMsgTip('恢复失败：' + ((e && e.message) || e), true);
   }
-}
-
-async function sendMessage() {
-  const input = $('msgInput');
-  const btn = $('msgSend');
-  if (!input || !btn) return;
-  const text = input.value.trim();
-  if (!text) { setMessagesStatus('消息内容不能为空', true); return; }
-  btn.disabled = true;
-  setMessagesStatus('正在发送到 GitHub…', false);
-  try {
-    const r = await requestPushMessage(text);
-    if (r && r.ok) {
-      input.value = '';
-      if (messagesOpen) renderMessages(r.items || []);
-      setMessagesStatus(r.reason || '发送成功', false);
-      try { await markMessagesSeen(); } catch (_) { /* 忽略 */ }
-      void updateMsgBadge();
-    } else {
-      // 失败保留输入框内容：用户不用重打一遍
-      setMessagesStatus('发送失败：' + ((r && r.reason) || '未知原因'), true);
-    }
-  } finally {
-    btn.disabled = false;
+  await refreshInboxButton();
+});
+onClick('menuArchiveInbox', async () => {
+  $('menu').hidden = true;
+  let st;
+  try { st = await readInboxState(); } catch (e) {
+    showMsgTip('读取消息箱状态失败：' + ((e && e.message) || e), true);
+    return;
   }
-}
+  if (!st.noteId || !notesCache[st.noteId] || notesCache[st.noteId].deleted) {
+    showMsgTip('消息箱笔记不存在，请先拉取一次', true);
+    return;
+  }
+  const ok = confirm('归档消息箱？\n\n'
+    + '· 首行带 ★ 的消息块会保留\n'
+    + '· 其余消息块整块清除，并记为「已删」（不会复活）\n'
+    + '· 建议先把要留的内容首行加上 ★');
+  if (!ok) return;
+  let titles = {};
+  try { titles = await readInboxTitles(); } catch (_) { titles = {}; }
+  // 最后一次落盘放在所有 await 之后：此后同步计算 + 重载编辑区，不给吞输入留窗口
+  await persist();
+  const note = notesCache[st.noteId];
+  if (!note || note.deleted) { showMsgTip('消息箱笔记不存在，请先拉取一次', true); return; }
+  const isCurrent = currentId === note.id;
+  const sel = isCurrent ? captureSelectionOffsets(editor.el) : null;
+  const prevContent = note.content || '';
+  const res = archiveInboxHtml(prevContent);
+  const tomb = scanTombstones(res.html, st, titles);
+  note.content = res.html;
+  note.updatedAt = Date.now();
+  if (isCurrent) { currentNote = note; editor.load(note.content); if (sel) restoreSelectionOffsets(editor.el, sel); }
+  const snapshot = { ...notesCache, [note.id]: note };
+  try {
+    await chrome.storage.local.set({ notes: snapshot });
+  } catch (e) {
+    note.content = prevContent;
+    if (isCurrent) editor.load(prevContent);
+    showMsgTip('归档失败（存储写入失败）：' + ((e && e.message) || e), true);
+    return;
+  }
+  notesCache = snapshot;
+  try {
+    await writeInboxState({
+      ...tomb.state,
+      noteId: note.id,
+      lastPullAt: st.lastPullAt,
+      lastPullError: st.lastPullError,
+    });
+  } catch (_) { /* 状态写失败：下次拉取的墓碑扫描会补做 */ }
+  renderList($('search').value);
+  if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
+  showMsgTip('已归档：保留 ' + res.kept + ' 块，清除 ' + res.removed + ' 块');
+});
+onClick('menuResetInbox', async () => {
+  $('menu').hidden = true;
+  const ok = confirm('重置消息箱？\n\n'
+    + '· 清空去重 / 已删记录，下次拉取从头累加\n'
+    + '· 「' + INBOX_NOTE_TITLE + '」笔记的现有内容会被清空\n'
+    + '· 源头仓库不会被改动（扩展只读）');
+  if (!ok) return;
+  let st;
+  try { st = await readInboxState(); } catch (_) { st = null; }
+  await persist();
+  const note = st && st.noteId ? notesCache[st.noteId] : null;
+  if (note && !note.deleted) {
+    const isCurrent = currentId === note.id;
+    const prevContent = note.content || '';
+    note.content = '';
+    note.updatedAt = Date.now();
+    if (isCurrent) { currentNote = note; editor.load(''); }
+    const snapshot = { ...notesCache, [note.id]: note };
+    try {
+      await chrome.storage.local.set({ notes: snapshot });
+      notesCache = snapshot;
+    } catch (e) {
+      note.content = prevContent;
+      if (isCurrent) editor.load(prevContent);
+      showMsgTip('重置失败（存储写入失败）：' + ((e && e.message) || e), true);
+      return;
+    }
+  }
+  try { await resetInboxState(); } catch (e) {
+    showMsgTip('重置状态失败：' + ((e && e.message) || e), true);
+    return;
+  }
+  renderList($('search').value);
+  showMsgTip('已重置消息箱，点「拉取消息」从头开始');
+  await refreshInboxButton();
+});
 
 onClick('menuLog', async () => {
   $('menu').hidden = true;
@@ -1200,10 +1260,13 @@ onNotesChanged((newVal) => {
   const notes = Object.values(notesCache).sort((a, b) => b.updatedAt - a.updatedAt);
   if (notes.length === 0) await newNote();
   else await selectNote(notes[0].id);
-  // 消息面板启动只读本地缓存算未读角标，不主动打 GitHub：开窗已有一次全量备份流程，
-  // 两路 GitHub 请求叠加会白占配额与启动时间；要最新消息时打开面板或点「⟳ 刷新」。
+  // 消息箱（v0.6.0）：清理旧消息面板遗留键 + 刷新按钮提示；已配置仓库时启动自动拉一次。
+  // 自动拉取放页面侧（不放 SW）：追加必须与页面 notesCache / persist 串行，
+  // 且与开窗的 GitHub 全量备份并列、互不阻塞（不 await）。
   try {
-    myAuthor = await currentAuthor();
-    await updateMsgBadge();
-  } catch (_) { /* 角标失败不阻塞启动 */ }
+    await cleanupLegacyKeys();
+    await refreshInboxButton();
+    const cfg = await getMessagesConfig();
+    if (cfg.repo) void pullInbox({ auto: true });
+  } catch (_) { /* 消息箱初始化失败不阻塞启动 */ }
 })();
