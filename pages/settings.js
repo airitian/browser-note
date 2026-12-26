@@ -6,9 +6,9 @@ import {
 } from '../lib/github-backup.js';
 import { readLiveStatus } from '../lib/live.js';
 import {
-  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, readMessagesStatus,
-  MAX_AUTHOR,
-} from '../lib/github-messages.js';
+  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, readInboxStatusSummary,
+  cleanupLegacyKeys, MAX_AUTHOR,
+} from '../lib/messages.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -80,8 +80,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // GitHub 全量备份状态由 SW 写入，开着设置页也能实时看到手动/每日结果
   if (changes.githubBackupStatus) renderGithubBackupStatus();
   if (changes.githubBackup) refreshGithubConfigForm();
-  // 消息面板状态由 SW 写入（拉取/发送都在后台执行），开着设置页也能实时看到结果
-  if (changes.githubMessagesStatus) renderMessagesStatus();
+  // 消息箱状态由页面侧写入（messageInbox），开着设置页也能实时看到拉取结果
+  if (changes.messageInbox) renderMessagesStatus();
   // 实时通道状态（推送写入 / 拉取命中与否）
   if (changes.liveSyncStatus) renderLiveStatus();
 });
@@ -297,6 +297,8 @@ $('snapNow').onclick = async () => {
   renderLiveStatus();
   refreshMessagesForm();
   renderMessagesStatus();
+  // 旧消息面板（v0.5.x）遗留键下线后必须清掉，避免白占 storage.local 配额
+  try { await cleanupLegacyKeys(); } catch (_) { /* 清理失败不影响设置页 */ }
 })();
 
 $('saveSettings').onclick = async () => {
@@ -528,9 +530,10 @@ $('ghBackupNow').onclick = async () => {
   }
 };
 
-// ===== GitHub 消息仓库（2026-12-25）=====
+// ===== GitHub 消息仓库（消息箱 · v0.6.0 只读拉取）=====
 // 令牌复用上方备份配置，仓库独立：这里只存 owner/repo/branch，走独立 storage key，
 // 绝不并入 settings（上方 saveSettings 是固定五字段整体覆盖）也不并入 githubBackup。
+// 扩展对该仓库**只读**：保存时只做一次仓库元数据 GET 校验，永不写入。
 function showMessagesTip(text, ok = true) {
   flashGhTip($('msgSavedTip'), text, ok);
 }
@@ -551,23 +554,27 @@ async function renderMessagesStatus() {
   const box = $('msgStatus');
   if (!box) return;
   let st = null;
-  try { st = await readMessagesStatus(); } catch (_) { /* 存储不可用：展示降级文案 */ }
+  try { st = await readInboxStatusSummary(); } catch (_) { /* 存储不可用：展示降级文案 */ }
   box.hidden = false;
-  if (!st || typeof st.at !== 'number') {
+  if (!st) {
     box.className = 'snap-status';
-    box.textContent = '消息面板：尚无运行记录。保存仓库后，打开笔记窗口工具栏的消息面板即可收发。';
+    box.textContent = '消息箱：读取状态失败。';
     return;
   }
-  const when = absTime(st.at);
-  const action = st.action === 'send' ? '发送' : '拉取';
-  if (st.ok) {
-    box.className = 'snap-status ok';
-    box.textContent = `上次${action}成功：${when}${st.reason ? '（' + st.reason + '）' : ''}`;
-  } else {
+  const base = '消息箱（只读拉取）：已累加 ' + st.pulledCount + ' 条，已删墓碑 ' + st.deletedCount + ' 条。';
+  if (st.lastPullError) {
     box.className = 'snap-status fail';
-    box.textContent = `上次${action}失败：${st.reason || '未知原因'}（${when}）`
-      + (/401|403|令牌/.test(st.reason || '') ? '；请确认 PAT 已勾选该仓库 Contents 读写' : '');
+    box.textContent = base + '上次拉取失败：' + st.lastPullError
+      + (/401|403|令牌/.test(st.lastPullError) ? '；请确认 PAT 已勾选该仓库 Contents 读权限' : '');
+    return;
   }
+  if (!st.lastPullAt) {
+    box.className = 'snap-status';
+    box.textContent = base + '尚未拉取过：保存仓库后点笔记窗口工具栏的气泡图标即可拉取。';
+    return;
+  }
+  box.className = 'snap-status ok';
+  box.textContent = base + '上次拉取：' + absTime(st.lastPullAt) + '（' + relTime(st.lastPullAt) + '）。';
 }
 
 let msgSaveBusy = false;
@@ -601,19 +608,19 @@ $('msgSaveConfig').onclick = async () => {
   msgSaveBusy = true;
   btn.disabled = true;
   try {
+    // validateMessagesRepo 内部已改为「非私有即抛错」：公开仓库一律拒绝保存
     const check = await validateMessagesRepo(backup.token, owner, repo);
     await saveMessagesConfig({ owner, repo, branch: branchInput || check.defaultBranch });
-    // 公开仓库不拒绝保存（消息内容由用户自担），但必须把风险摆到台面上
-    showMessagesTip(check.private
-      ? `配置已保存（${check.fullName}，私有仓库）`
-      : `配置已保存，但 ${check.fullName} 是公开仓库：消息内容对外可见`, true);
+    showMessagesTip(`配置已保存（${check.fullName}，私有仓库，只读拉取）`, true);
   } catch (e) {
     const kind = e && e.kind;
     showMessagesTip(kind === 'auth'
-      ? '令牌失效或未授权该仓库（401/403）：请确认 fine-grained PAT 已勾选这个仓库的 Contents 读写'
-      : kind === 'network'
-        ? '校验失败：网络不可达，请稍后重试（配置未保存）'
-        : '校验失败：' + ((e && e.message) || e), false);
+      ? '令牌失效或未授权该仓库（401/403）：请确认 fine-grained PAT 已勾选这个仓库的 Contents 读权限'
+      : kind === 'private'
+        ? '该仓库不是私有仓库，已拒绝保存（行为变更：v0.6.0 起公开仓库不再允许保存）'
+        : kind === 'network'
+          ? '校验失败：网络不可达，请稍后重试（配置未保存）'
+          : '校验失败：' + ((e && e.message) || e), false);
   } finally {
     msgSaveBusy = false;
     btn.disabled = false;

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.5.31">
+  <link rel="stylesheet" href="../styles/app.css?v=0.6.0">
 </head>
 <body class="settings-body">
   <div class="settings-card">
@@ -43,8 +43,11 @@
     <div id="ghBackupTip" class="saved-tip" hidden></div>
   </div>
   <div class="settings-card">
-    <h2>GitHub 消息仓库</h2>
-    <p class="hint">消息面板（工具栏对话气泡图标）读写一个<b>独立</b>的 GitHub 仓库：<b>一周一个 JSON 文件</b>（<code>messages/&lt;ISO年&gt;-W&lt;周&gt;.json</code>，按本机时区划分），文件内是一个消息数组；面板里可发送、编辑单条、删除单条、删除整周文件，删除会立即提交并同步到所有设备。<b>令牌复用上方「GitHub 全量备份」的 PAT</b>——该 PAT 必须同时勾选这个仓库的 Contents 读写，否则会 403。公开仓库会让消息内容对外可见。</p>
+    <h2>GitHub 消息仓库（消息箱 · 只读）</h2>
+    <p class="hint">工具栏对话气泡图标 = <b>拉取消息</b>：从下面配置的<b>独立私有仓库</b>（默认 <code>airitian/muse-messages</code>）<b>只读</b>拉取消息，累加进一篇专用笔记「📥 消息箱」。<b>扩展永不写入该仓库</b>（任何写请求都不存在），消息由 Muse 推送端维护。<b>令牌复用上方「GitHub 全量备份」的 PAT</b>——该 PAT 必须同时勾选这个仓库的 Contents <b>读</b>权限，否则会 403。</p>
+    <p class="hint">拉取规则：读 <code>messages/&lt;YYYY-MM-DD&gt;.json</code>（今天 + 昨天；断档按上次拉取日期逐日补拉，<b>上限 7 天</b>）；当天文件不存在时回退读周文件 <code>messages/&lt;ISO年&gt;-W&lt;周&gt;.json</code> 并按 <code>ts</code> 日期过滤（跨周时两个周文件都会查）。非 JSON 数组<b>整批拒绝</b>，不导入脏数据。</p>
+    <p class="hint">在笔记里直接<b>标记 / 删除 / 编辑</b>：首行加 <code>★</code> = 保留（菜单「标记保留」作用于光标所在块）；整块删掉 = 不要（下次拉取不复活，可「恢复已删」）；删掉 <code>&lt;!-- msg:id --&gt;</code> 标记行但保留内容 = 该块降级为普通文本。消息箱笔记就是普通笔记，七牛同步与 GitHub 全量备份自动带上它。</p>
+    <p class="hint"><b>行为变更（v0.6.0）</b>：公开仓库<b>一律拒绝保存</b>（旧版只告警）。消息内容会整段进笔记并随七牛 / 备份链路外发，公开仓库是不可逆外泄面。</p>
     <label>仓库所有者 (Owner)<input id="msgOwner" autocomplete="off" placeholder="留空则沿用备份仓库的 Owner"></label>
     <label>仓库名 (Repo)<input id="msgRepo" autocomplete="off" placeholder="与备份仓库不同的仓库"></label>
     <label>分支 (Branch)<input id="msgBranch" autocomplete="off" placeholder="留空用仓库默认分支"></label>
@@ -65,6 +68,6 @@
     <div id="snapTip" class="saved-tip" hidden></div>
     <div id="snapList"></div>
   </div>
-  <script type="module" src="../pages/settings.js?v=0.5.31"></script>
+  <script type="module" src="../pages/settings.js?v=0.6.0"></script>
 </body>
 </html>
