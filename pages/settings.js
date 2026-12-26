@@ -7,6 +7,7 @@ import {
 import { readLiveStatus } from '../lib/live.js';
 import {
   getMessagesConfig, saveMessagesConfig, validateMessagesRepo, readMessagesStatus,
+  MAX_AUTHOR,
 } from '../lib/github-messages.js';
 
 const $ = (id) => document.getElementById(id);
@@ -352,6 +353,13 @@ $('ghSaveConfig').onclick = async () => {
   }
   if (!token && !cur.token) {
     showGhSavedTip('请填写 GitHub fine-grained PAT（只勾该仓库 Contents 读写）', false);
+    return;
+  }
+  // 设备名会原样写进消息面板的 author 字段：超长会被写保护判成「无法无损保存」，
+  // 导致该周消息无法编辑/删除。这里显式拒绝并告知，绝不静默截断（用户需要知道
+  // 自己填的值被拒了）。输入框另有 maxlength 兜底，lib 侧 authorOf() 也会截断。
+  if (deviceName.length > MAX_AUTHOR) {
+    showGhSavedTip(`设备名最长 ${MAX_AUTHOR} 个字符（当前 ${deviceName.length} 个），请缩短后再保存`, false);
     return;
   }
   ghSaveBusy = true;

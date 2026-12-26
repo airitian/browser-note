@@ -33,7 +33,7 @@
     </label>
     <label>仓库所有者 (Owner)<input id="ghOwner" autocomplete="off" placeholder="用户名或组织"></label>
     <label>私有仓库名 (Repo)<input id="ghRepo" autocomplete="off"></label>
-    <label>设备名（可选）<input id="ghDeviceName" autocomplete="off" placeholder="留空用随机设备 ID"></label>
+    <label>设备名（可选，≤40 字符）<input id="ghDeviceName" autocomplete="off" maxlength="40" placeholder="留空用随机设备 ID"></label>
     <button id="ghSaveConfig">保存 GitHub 备份配置</button>
     <button id="ghCopyToken" type="button">复制令牌（供 Muse 推送端使用）</button>
     <p class="hint">「复制令牌」只在点击瞬间把已保存的 PAT 写入<b>系统剪贴板</b>：不显示在页面上、不落盘、不发网络请求（浏览器拒绝剪贴板写入时会用一个离屏临时文本框降级复制，用完立即销毁）。用于在终端执行 <code>python push_message.py --save-token</code> 把令牌交接给 Muse 推送端。剪贴板是明文，请粘贴后自行清理。</p>
