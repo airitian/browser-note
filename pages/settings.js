@@ -398,6 +398,90 @@ $('ghSaveConfig').onclick = async () => {
   }
 };
 
+// ===== 复制令牌（供 Muse 推送端使用）=====
+// 设计约束（与 refreshGithubConfigForm 的注释同源，且更严格）：明文 PAT 一旦渲染
+// 进 DOM（哪怕是 type=password 的 input、哪怕只是某个文本节点），就多了一个肩窥 /
+// 截图 / 页面脚本误读的外泄面，而 settings.html 是纯静态页，令牌没有任何理由出现在
+// 这里。因此本按钮只走一条路：点击瞬间从 storage 读出 → 直接写系统剪贴板 → 局部
+// 变量立刻清空。全程不写 input.value、不写 textContent、不落盘、不发网络请求。
+// 剪贴板是用户主动选择的交付方式：由用户自己在终端粘贴给 push_message.py --save-token。
+
+// 降级复制：navigator.clipboard 不可用或被拒时用 execCommand。
+// 临时 textarea 用完立刻 remove —— 留在 DOM 上就等于把令牌明文挂在页面上，
+// 与上面的约束直接冲突；remove 之前先把 value 抹掉，避免元素脱离文档前的空窗。
+function legacyCopyText(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy');
+  } catch (_) {
+    ok = false;
+  } finally {
+    ta.value = '';
+    ta.remove();
+  }
+  return ok;
+}
+
+let ghCopyBusy = false;
+const ghCopyBtn = $('ghCopyToken');
+// 老版本 HTML 可能没有这个按钮：缺元素时静默跳过，不让整个设置页初始化崩掉
+if (ghCopyBtn) {
+  ghCopyBtn.onclick = async () => {
+    // 防连点：busy 标志与 disabled 必须在第一个 await 之前同步置位。
+    // 若等到读完 storage 再置位，两次快速点击会双双通过守卫、复制两次
+    // （实测踩过：guard 放在 await 之后时并发点击产生了 2 次写入）。
+    if (ghCopyBusy) return;
+    ghCopyBusy = true;
+    ghCopyBtn.disabled = true;
+    let t = '';
+    let cfg = null;
+    try {
+      try {
+        cfg = await getGithubBackupConfig();
+      } catch (e) {
+        showGhSavedTip('读取本地配置失败：' + ((e && e.message) || e), false);
+        return;
+      }
+      if (!cfg || !cfg.token) {
+        showGhSavedTip('尚未配置令牌，请先保存 GitHub 备份配置', false);
+        return;
+      }
+      t = cfg.token;
+      let ok = false;
+      try {
+        // 设置页是扩展页且有焦点，clipboard API 可用
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(t);
+          ok = true;
+        }
+      } catch (_) {
+        ok = false; // 权限被拒 / 非安全上下文 → 走 execCommand 降级
+      }
+      if (!ok) ok = legacyCopyText(t);
+      showGhSavedTip(ok
+        ? '令牌已复制到剪贴板（仅本次，不落盘）。请在终端运行：python push_message.py --save-token'
+        : '复制失败：浏览器拒绝了剪贴板写入，请确认设置页处于前台并已获得焦点后重试', ok);
+    } finally {
+      // 令牌局部变量用完即弃：只丢弃引用，不就地改 cfg 对象本身——
+      // 当前 lib 每次返回新对象所以怎么抹都安全，但若将来改成返回缓存引用，
+      // 就地抹值会把内存里那份令牌擦掉，反而污染共享状态。
+      t = '';
+      cfg = null;
+      ghCopyBusy = false;
+      ghCopyBtn.disabled = false;
+    }
+  };
+}
+
 $('ghBackupNow').onclick = async () => {
   const btn = $('ghBackupNow');
   let cfg;
