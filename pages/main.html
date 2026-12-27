@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.6.2">
+  <link rel="stylesheet" href="../styles/app.css?v=0.6.3">
 </head>
 <body class="app-body">
   <div class="app">
@@ -15,7 +15,7 @@
         <input id="title" class="title-input" placeholder="无标题">
         <input id="search" class="search-input" type="text" placeholder="搜索">
         <span class="status" id="status">本地</span>
-        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.2</span>
+        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.3</span>
         <button class="tool-btn code-btn" id="codeBtn" title="插入代码/JSON 块：选中文字则转为代码块；直接粘贴 JSON 会自动美化+高亮">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </button>
@@ -47,6 +47,16 @@
         <div class="menu-log" id="menuLogPanel" hidden></div>
       </div>
       <div class="editor" id="editor" contenteditable="true" spellcheck="false"></div>
+      <!-- 消息箱折叠列表独立展示层：折叠态不写进 contenteditable 笔记（白名单清洗会剥属性）。
+           点标题展开/收起，展开区含编辑/删除；左侧页签或「← 返回笔记」切回普通笔记 -->
+      <div class="inbox-pane" id="inboxPane" hidden>
+        <div class="inbox-head">
+          <button class="tool-btn" id="inboxBack" title="返回笔记">← 返回笔记</button>
+          <span class="inbox-title">📥 消息箱</span>
+          <span class="inbox-count" id="inboxCount"></span>
+        </div>
+        <div class="inbox-list" id="inboxList"></div>
+      </div>
       <!-- 消息箱提示条：拉取结果 / 报错（自动隐藏，不挡编辑） -->
       <div class="msg-tip" id="msgTip" hidden></div>
       <!-- 文章阅读面板：列表（七牛 video2note 空间动态列举 .md）→ 阅读（Markdown 笔记） -->
@@ -70,6 +80,6 @@
       </div>
     </main>
   </div>
-  <script type="module" src="../pages/main.js?v=0.6.2"></script>
+  <script type="module" src="../pages/main.js?v=0.6.3"></script>
 </body>
 </html>

@@ -484,3 +484,82 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   word-break: break-word;
 }
 .msg-tip.fail { background: rgba(163, 45, 45, 0.94); }
+
+/* ===== 消息箱折叠列表（v0.6.3 独立展示层）=====
+   折叠态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
+   与 .articles-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
+.inbox-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #FFFFFF;
+  overflow: hidden;
+}
+.inbox-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 0.5px solid #E2E0DA;
+  background: #FFFFFF;
+  flex: none;
+}
+.inbox-title { font-size: 14px; font-weight: 600; flex: 1; }
+.inbox-count { font-size: 11px; color: #888780; }
+.inbox-list { flex: 1; overflow-y: auto; padding: 6px 12px 28px; }
+.inbox-item {
+  padding: 8px 6px;
+  border-bottom: 0.5px solid #F1EFE8;
+}
+.inbox-item-time { font-size: 11px; color: #888780; line-height: 1.5; user-select: none; }
+.inbox-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.55;
+  cursor: pointer;
+  word-break: break-word;
+  padding: 2px 0;
+}
+.inbox-item-title:hover { color: #185FA5; }
+.inbox-item-title::before { content: '▸ '; color: #B4B2A9; font-size: 11px; }
+.inbox-item.expanded .inbox-item-title::before { content: '▾ '; }
+.inbox-detail {
+  margin-top: 6px;
+  padding: 8px 10px;
+  background: #F7F6F2;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+.inbox-detail-line { margin: 2px 0; }
+.inbox-detail a { color: #185FA5; cursor: pointer; }
+.inbox-tags { color: #5F5E5A; }
+.inbox-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 0.5px solid #E2E0DA;
+}
+.inbox-actions .tool-btn { padding: 3px 10px; font-size: 12px; }
+.inbox-del-btn { color: #A32D2D; border-color: #E8B4B4; }
+.inbox-edit-area {
+  min-height: 64px;
+  padding: 8px 10px;
+  background: #FFFFFF;
+  border: 0.5px solid #D3D1C7;
+  border-radius: 6px;
+  outline: none;
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+.inbox-free {
+  padding: 8px 6px;
+  color: #5F5E5A;
+  font-size: 12px;
+  line-height: 1.7;
+  border-bottom: 0.5px solid #F1EFE8;
+  word-break: break-word;
+}
