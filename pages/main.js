@@ -39,7 +39,7 @@ let settings = null;
 let notesCache = {};       // 全部笔记的内存副本，作为渲染与保存的权威来源
 let articlesOpen = false;  // 文章面板是否打开（Esc 返回链用）
 let inboxNoteId = '';      // 消息箱笔记 id 的内存镜像（来自 messageInbox.noteId，让 renderList 保持同步）
-let inboxOpen = false;     // 是否处于消息折叠列表视图（#inboxPane 可见、#editor 隐藏）
+let inboxOpen = false;     // 是否处于消息折叠列表视图（#inboxPane 可见；#editor 与工具栏隐藏）
 const inboxExpanded = new Set(); // 折叠列表展开态按 msg id 记忆，拉取刷新后保留
 let inboxEditingId = '';   // 就地编辑中的 msg id（空串表示无编辑态）
 let inboxDraft = null;     // 编辑草稿 HTML（仅内存）：筛选/折叠把编辑行暂时隐藏也不丢输入
@@ -54,10 +54,14 @@ function setInboxView(open) {
   inboxOpen = !!open;
   const pane = $('inboxPane');
   const ed = $('editor');
+  const bar = $('toolbar');
   if (pane) pane.hidden = !inboxOpen;
   if (ed) ed.hidden = inboxOpen;
+  // v0.6.7 精简单视图：消息视图下整条工具栏隐藏（返回/搜索/保存/文章/菜单均不显示）
+  if (bar) bar.hidden = inboxOpen;
   if (inboxOpen) {
     $('menu').hidden = true;
+    $('menuLogPanel').hidden = true;
     renderInboxView();
   } else {
     inboxEditingId = '';
@@ -507,7 +511,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.6';
+document.title = '浏览器笔记 v0.6.7';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -795,7 +799,7 @@ function showMsgTip(text, isFail) {
   showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
 }
 
-// ===== 消息折叠列表独立展示层（v0.6.6）=====
+// ===== 消息折叠列表独立展示层（v0.6.7）=====
 // 折叠态/分组态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
 // 因此既能经 sanitizeContent / 七牛同步 / GitHub 备份，又不会保存一次就散架。
 function renderInboxView() {
@@ -948,15 +952,6 @@ async function deleteInboxEntry(id) {
   renderInboxView();
   showMsgTip('消息已删除，下次拉取不会复活（不可从列表恢复）');
 }
-
-// 「← 返回笔记」与点左侧普通页签等价：回到最近编辑的普通笔记，没有则新建空白笔记
-onClick('inboxBack', () => {
-  const notes = Object.values(notesCache)
-    .filter((n) => n && !n.deleted && !isInboxNote(n))
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (notes.length) void selectNote(notes[0].id);
-  else void newNote();
-});
 
 async function refreshInboxButton(extra) {
   const btn = $('msgBtn');

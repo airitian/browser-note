@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.6.6">
+  <link rel="stylesheet" href="../styles/app.css?v=0.6.7">
 </head>
 <body class="app-body">
   <div class="app">
@@ -11,11 +11,11 @@
       <button class="new-btn" id="newBtn" title="新建笔记">+</button>
     </aside>
     <main class="editor-pane">
-      <div class="toolbar">
+      <div class="toolbar" id="toolbar">
         <input id="title" class="title-input" placeholder="无标题">
         <input id="search" class="search-input" type="text" placeholder="搜索">
         <span class="status" id="status">本地</span>
-        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.6</span>
+        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.7</span>
         <button class="tool-btn code-btn" id="codeBtn" title="插入代码/JSON 块：选中文字则转为代码块；直接粘贴 JSON 会自动美化+高亮">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </button>
@@ -47,17 +47,16 @@
         <div class="menu-log" id="menuLogPanel" hidden></div>
       </div>
       <div class="editor" id="editor" contenteditable="true" spellcheck="false"></div>
-      <!-- 消息箱折叠列表独立展示层：折叠态不写进 contenteditable 笔记（白名单清洗会剥属性）。
-           点标题展开/收起，展开区含编辑/删除；左侧页签或「← 返回笔记」切回普通笔记 -->
+      <!-- 消息箱折叠列表独立展示层（精简单视图）：进入该视图时整条工具栏隐藏，
+           计数跟在类目 chips 行后；退出方式 = 点左侧任意页签，或点左下角 + 新建笔记。
+           折叠态不写进 contenteditable 笔记（白名单清洗会剥属性）。 -->
       <div class="inbox-pane" id="inboxPane" hidden>
-        <div class="inbox-head">
-          <button class="tool-btn" id="inboxBack" title="返回笔记">← 返回笔记</button>
-          <span class="inbox-title">📥 消息箱</span>
+        <!-- 一级类型筛选 chips；选中「羊毛」时其下方展开二级类目 chips（全部在展示层计算） -->
+        <div class="inbox-chips-row">
+          <div class="inbox-chips" id="inboxChips"></div>
           <span class="inbox-count" id="inboxCount"></span>
         </div>
-        <!-- 一级类型筛选 chips；选中「羊毛」时其下方展开二级类目 chips（全部在展示层计算） -->
-        <div class="inbox-chips" id="inboxChips"></div>
-        <div class="inbox-chips inbox-subchips" id="inboxSubChips" hidden></div>
+        <div class="inbox-subchips" id="inboxSubChips" hidden></div>
         <div class="inbox-list" id="inboxList"></div>
       </div>
       <!-- 消息箱提示条：拉取结果 / 报错（自动隐藏，不挡编辑） -->
@@ -83,6 +82,6 @@
       </div>
     </main>
   </div>
-  <script type="module" src="../pages/main.js?v=0.6.6"></script>
+  <script type="module" src="../pages/main.js?v=0.6.7"></script>
 </body>
 </html>

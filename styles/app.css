@@ -485,7 +485,7 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 }
 .msg-tip.fail { background: rgba(163, 45, 45, 0.94); }
 
-/* ===== 消息箱折叠列表（v0.6.6：类型分组 + 羊毛二级类目 + 时间到秒）=====
+/* ===== 消息箱折叠列表（v0.6.7：精简单视图，无头部/无返回按钮，计数跟在类目行后）=====
    折叠态/分组态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
    与 .articles-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
 .inbox-pane {
@@ -496,33 +496,42 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   background: #FFFFFF;
   overflow: hidden;
 }
-.inbox-head {
+
+/* 一级 chips 行 + 右侧计数：放不下时计数自动折到下一行并仍靠右 */
+.inbox-chips-row {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 10px;
   padding: 8px 14px;
   border-bottom: 0.5px solid #E2E0DA;
   background: #FFFFFF;
   flex: none;
 }
-.inbox-title { font-size: 14px; font-weight: 600; flex: 1; }
-.inbox-count { font-size: 11px; color: #888780; }
-
-/* 一级 / 二级筛选 chips */
+.inbox-count {
+  margin-left: auto;
+  flex: none;
+  padding-top: 3px;
+  font-size: 11px;
+  color: #888780;
+  white-space: nowrap;
+  line-height: 1.4;
+}
 .inbox-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 7px 14px;
-  border-bottom: 0.5px solid #E2E0DA;
-  background: #FFFFFF;
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
 }
-.inbox-chips[hidden] { display: none; }
 .inbox-subchips {
+  display: flex;
+  flex-wrap: wrap;
   gap: 5px;
   padding: 5px 14px 6px;
+  border-bottom: 0.5px solid #E2E0DA;
   background: #FBFAF8;
+  flex: none;
 }
 .inbox-chip {
   font-family: inherit;
