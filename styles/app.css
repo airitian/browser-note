@@ -485,7 +485,7 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 }
 .msg-tip.fail { background: rgba(163, 45, 45, 0.94); }
 
-/* ===== 消息箱折叠列表（v0.6.7：精简单视图，无头部/无返回按钮，计数跟在类目行后）=====
+/* ===== 消息箱折叠列表（v0.6.8：精简单视图，无头部/无返回按钮，计数跟在类目行后）=====
    折叠态/分组态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
    与 .articles-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
 .inbox-pane {

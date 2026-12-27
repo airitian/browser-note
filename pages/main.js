@@ -57,7 +57,7 @@ function setInboxView(open) {
   const bar = $('toolbar');
   if (pane) pane.hidden = !inboxOpen;
   if (ed) ed.hidden = inboxOpen;
-  // v0.6.7 精简单视图：消息视图下整条工具栏隐藏（返回/搜索/保存/文章/菜单均不显示）
+  // v0.6.8 精简单视图：消息视图下整条工具栏隐藏（返回/搜索/保存/文章/菜单均不显示）
   if (bar) bar.hidden = inboxOpen;
   if (inboxOpen) {
     $('menu').hidden = true;
@@ -511,7 +511,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.7';
+document.title = '浏览器笔记 v0.6.8';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -799,7 +799,7 @@ function showMsgTip(text, isFail) {
   showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
 }
 
-// ===== 消息折叠列表独立展示层（v0.6.7）=====
+// ===== 消息折叠列表独立展示层（v0.6.8）=====
 // 折叠态/分组态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
 // 因此既能经 sanitizeContent / 七牛同步 / GitHub 备份，又不会保存一次就散架。
 function renderInboxView() {
@@ -833,8 +833,18 @@ function renderInboxView() {
   renderInboxChips($('inboxChips'), $('inboxSubChips'), entries, {
     groupFilter: inboxGroupFilter,
     subFilter: inboxSubFilter,
-    onFilterGroup: (key) => { inboxGroupFilter = key; inboxSubFilter = '全部'; renderInboxView(); },
-    onFilterSub: (key) => { inboxSubFilter = key; renderInboxView(); },
+    onFilterGroup: (key) => {
+      inboxGroupFilter = key;
+      inboxSubFilter = '全部';
+      // 点某组筛选时顺手清掉该组的收起态：筛选后只剩一组/一类会省组头，不能让收起的组变成空白
+      if (key !== '全部') inboxCollapsedGroups.delete(key);
+      renderInboxView();
+    },
+    onFilterSub: (key) => {
+      inboxSubFilter = key;
+      if (key !== '全部') inboxCollapsedSubs.delete('羊毛/' + key);
+      renderInboxView();
+    },
   });
   // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/筛选/折叠/写盘失败回滚都不得吞掉用户输入
   const oldEdit = inboxEditingId ? list.querySelector('.inbox-edit-area') : null;
