@@ -824,11 +824,16 @@ async function doPullInbox() {
       await chrome.storage.local.set({ notes: snapshot });
     } catch (e) {
       note.content = prevContent;
+      // 新建的消息箱笔记从未落盘：必须从内存缓存移除，否则后续 selectNote()/persist()
+      // 会把这篇空笔记写出去，状态也不得指向它
+      if (rebuilt) delete notesCache[note.id];
       if (isCurrent) editor.load(prevContent);
       const reason = '写入本地存储失败（可能是 10MB 配额已满）：' + ((e && e.message) || e)
         + '；本次消息未写入笔记';
       showMsgTip(reason, true);
-      try { await writeInboxState({ ...nextState, noteId: note.id, lastPullError: reason }); } catch (_) { /* 忽略 */ }
+      const persistedNoteId = rebuilt ? '' : note.id;
+      try { await writeInboxState({ ...nextState, noteId: persistedNoteId, lastPullError: reason }); } catch (_) { /* 忽略 */ }
+      syncInboxNoteId({ noteId: persistedNoteId });
       return { ok: false, reason };
     }
     notesCache = snapshot;
@@ -871,9 +876,10 @@ onClick('msgBtn', async () => {
   try {
     const r = await pullInbox();
     let st = null;
-    try { st = await readInboxState(); } catch (_) { /* 沿用内存标识 */ }
-    syncInboxNoteId(st);
-    const targetId = (st && st.noteId) || inboxNoteId;
+    try { st = await readInboxState(); } catch (_) { /* 状态不可读则不切换视图 */ }
+    if (st) syncInboxNoteId(st);
+    // 以已落盘状态为准：绝不切到仅在内存态新建、未成功落盘的消息箱笔记
+    const targetId = (st && st.noteId) || '';
     const target = targetId ? notesCache[targetId] : null;
     if (wasInboxView) return; // 已在消息视图：仅刷新内容，不重复切换
     if (target && !target.deleted) {
@@ -979,12 +985,16 @@ async function renderSnapList(s, list) {
         notesCache = await getNotes();
         try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
         renderList($('search').value);
-        if (currentId && notesCache[currentId]) await selectNote(currentId);
-        else {
+        // 回退后同样不得展示消息内容：当前停在消息箱时改选最近编辑的普通笔记，没有则新建空笔记
+        const cur = currentId && notesCache[currentId];
+        if (cur && !isInboxNote(cur)) {
+          await selectNote(cur.id);
+        } else {
           const notes = Object.values(notesCache)
             .filter((n) => n && !n.deleted && !isInboxNote(n))
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
           if (notes.length) await selectNote(notes[0].id);
+          else await newNote();
         }
       } catch (err) {
         showLogTip('回退失败：' + (err && err.message ? err.message : err), true);
