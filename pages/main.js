@@ -45,11 +45,9 @@ let inboxEditingId = '';   // 就地编辑中的 msg id（空串表示无编辑�
 let inboxDraft = null;     // 编辑草稿 HTML（仅内存）：筛选/折叠把编辑行暂时隐藏也不丢输入
 let inboxDeleteConfirmId = ''; // 行内二次确认中的 msg id（空串表示无）
 let inboxDeleteTimer = 0;      // 确认态自动还原定时器（4 秒）
-// 分组筛选与折叠（全部仅内存）：分组只影响展示层排序/归类，不写进笔记，也不改编辑/删除定位
+// 分组筛选（仅内存）：分类只作筛选与徽标，不写进笔记，也不改编辑/删除定位
 let inboxGroupFilter = '全部';
 let inboxSubFilter = '全部';
-const inboxCollapsedGroups = new Set();
-const inboxCollapsedSubs = new Set();
 
 // 切入/切出消息折叠视图：独立展示层显隐，绝不把折叠态写进笔记 HTML。
 function setInboxView(open) {
@@ -517,7 +515,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.11';
+document.title = '浏览器笔记 v0.6.12';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -828,17 +826,12 @@ function renderInboxView() {
     if (sum.woolSubs.length > 1) text += ' · 羊毛 ' + sum.woolSubs.length + ' 类';
     countEl.textContent = text;
   }
-  // 清理已不存在的展开态/编辑态/折叠态，避免拉取/删除后内存残留
+  // 清理已不存在的展开态/编辑态/确认态，避免拉取/删除后内存残留
   const liveIds = new Set(entries.filter((e) => e.kind === 'message').map((e) => e.id));
   for (const id of Array.from(inboxExpanded)) if (!liveIds.has(id)) inboxExpanded.delete(id);
   if (inboxEditingId && !liveIds.has(inboxEditingId)) { inboxEditingId = ''; inboxDraft = null; }
   if (inboxDeleteConfirmId && !liveIds.has(inboxDeleteConfirmId)) {
     clearTimeout(inboxDeleteTimer); inboxDeleteTimer = 0; inboxDeleteConfirmId = '';
-  }
-  for (const g of Array.from(inboxCollapsedGroups)) if (!sum.groups.some((x) => x.key === g)) inboxCollapsedGroups.delete(g);
-  for (const s of Array.from(inboxCollapsedSubs)) {
-    const sub = s.split('/')[1] || '';
-    if (!sum.woolSubs.some((x) => x.key === sub)) inboxCollapsedSubs.delete(s);
   }
   renderInboxChips($('inboxChips'), $('inboxSubChips'), entries, {
     groupFilter: inboxGroupFilter,
@@ -846,17 +839,14 @@ function renderInboxView() {
     onFilterGroup: (key) => {
       inboxGroupFilter = key;
       inboxSubFilter = '全部';
-      // 点某组筛选时顺手清掉该组的收起态：筛选后只剩一组/一类会省组头，不能让收起的组变成空白
-      if (key !== '全部') inboxCollapsedGroups.delete(key);
       renderInboxView();
     },
     onFilterSub: (key) => {
       inboxSubFilter = key;
-      if (key !== '全部') inboxCollapsedSubs.delete('羊毛/' + key);
       renderInboxView();
     },
   });
-  // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/筛选/折叠/写盘失败回滚都不得吞掉用户输入
+  // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/筛选/写盘失败回滚都不得吞掉用户输入
   const oldEdit = inboxEditingId ? list.querySelector('.inbox-edit-area') : null;
   if (oldEdit) inboxDraft = oldEdit.innerHTML;
   renderInboxEntries(list, entries, {
@@ -864,18 +854,6 @@ function renderInboxView() {
     editingId: inboxEditingId,
     groupFilter: inboxGroupFilter,
     subFilter: inboxSubFilter,
-    collapsedGroups: inboxCollapsedGroups,
-    collapsedSubs: inboxCollapsedSubs,
-    onToggleGroup: (key) => {
-      if (inboxCollapsedGroups.has(key)) inboxCollapsedGroups.delete(key);
-      else inboxCollapsedGroups.add(key);
-      renderInboxView();
-    },
-    onToggleSub: (key) => {
-      if (inboxCollapsedSubs.has(key)) inboxCollapsedSubs.delete(key);
-      else inboxCollapsedSubs.add(key);
-      renderInboxView();
-    },
     onToggle: toggleInboxEntry,
     onEdit: (id) => { inboxEditingId = id; inboxDraft = null; renderInboxView(); },
     onCancelEdit: () => { inboxEditingId = ''; inboxDraft = null; renderInboxView(); },
