@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.6.1">
+  <link rel="stylesheet" href="../styles/app.css?v=0.6.2">
 </head>
 <body class="app-body">
   <div class="app">
@@ -15,7 +15,7 @@
         <input id="title" class="title-input" placeholder="无标题">
         <input id="search" class="search-input" type="text" placeholder="搜索">
         <span class="status" id="status">本地</span>
-        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.1</span>
+        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.2</span>
         <button class="tool-btn code-btn" id="codeBtn" title="插入代码/JSON 块：选中文字则转为代码块；直接粘贴 JSON 会自动美化+高亮">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </button>
@@ -24,7 +24,8 @@
           文章
         </button>
         <!-- 消息箱入口：纯图标（600px 小窗工具栏已无余量，加文字会挤爆）。
-             点击 = 只读拉取 GitHub 私有仓库消息并累加进「📥 消息箱」笔记；
+             点击 = 只读拉取 GitHub 私有仓库消息并累加进「📥 消息箱」笔记，同时切换到消息视图；
+             消息箱笔记不在左侧页签列表，点左侧任意页签即返回普通笔记。
              上次拉取时间 / 新增条数放在 title 与编辑区底部的提示条里 -->
         <button class="tool-btn msg-btn" id="msgBtn" title="拉取消息（只读拉取 GitHub 私有仓库，累加进「📥 消息箱」笔记）">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -69,6 +70,6 @@
       </div>
     </main>
   </div>
-  <script type="module" src="../pages/main.js?v=0.6.1"></script>
+  <script type="module" src="../pages/main.js?v=0.6.2"></script>
 </body>
 </html>

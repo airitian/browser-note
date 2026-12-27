@@ -34,6 +34,19 @@ let currentNote = null;   // 当前笔记的内存副本，避免保存前再发
 let settings = null;
 let notesCache = {};       // 全部笔记的内存副本，作为渲染与保存的权威来源
 let articlesOpen = false;  // 文章面板是否打开（Esc 返回链用）
+let inboxNoteId = '';      // 消息箱笔记 id 的内存镜像（来自 messageInbox.noteId，让 renderList 保持同步）
+
+// 消息箱笔记判定：以状态里的 noteId 为唯一权威，避免仅凭标题误隐藏用户自建的同名笔记。
+// 仅当状态尚无 noteId 时，才用「专用标题 + 消息标记行」兜底识别旧版遗留消息箱。
+function isInboxNote(n) {
+  if (!n || n.deleted) return false;
+  if (inboxNoteId) return n.id === inboxNoteId;
+  return (n.title || '') === INBOX_NOTE_TITLE && /<!--\s*msg:/.test(n.content || '');
+}
+
+function syncInboxNoteId(state) {
+  inboxNoteId = (state && typeof state.noteId === 'string') ? state.noteId : '';
+}
 
 function uid() {
   return 'n_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -95,15 +108,20 @@ function renderList(filter = '') {
     .sort((a, b) => (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0)
       || (a.updatedAt || 0) - (b.updatedAt || 0));
   const f = filter.trim().toLowerCase();
-  const items = notes.filter((n) => !f || (n.title || '').toLowerCase().includes(f));
+  // 序号必须先基于「未排除消息箱的完整排序列表」计算，再过滤掉消息箱与搜索不匹配项。
+  // 历史事故：先过滤再编号会让普通笔记的创建序号整体偏移，正文与角标对不上。
+  // 消息箱只从 #msgBtn 进入，既不出现在页签列表，也不出现在搜索结果里。
+  const items = notes
+    .map((n, i) => ({ n, index: i }))
+    .filter(({ n }) => !isInboxNote(n) && (!f || (n.title || '').toLowerCase().includes(f)));
   const list = $('noteList');
   list.innerHTML = '';
-  items.forEach((n, i) => {
+  items.forEach(({ n, index }) => {
     const div = document.createElement('div');
     div.className = 'note-item' + (n.id === currentId ? ' active' : '');
     // Array.from 取首个码点：emoji 等代理对字符不会被切成半个；纯空白标题按无标题处理
     const head = (n.title || '').trim();
-    div.textContent = head ? Array.from(head)[0] : String(i + 1);
+    div.textContent = head ? Array.from(head)[0] : String(index + 1);
     div.title = (n.title || '(无标题)') + ' · ' + fmtTime(n.updatedAt);
     div.onclick = () => selectNote(n.id);
     list.appendChild(div);
@@ -453,7 +471,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.0';
+document.title = '浏览器笔记 v0.6.2';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -745,6 +763,7 @@ async function refreshInboxButton(extra) {
   if (!btn) return;
   let st;
   try { st = await readInboxState(); } catch (_) { return; }
+  syncInboxNoteId(st);
   const parts = ['拉取消息：只读拉取 GitHub 私有仓库，累加进「' + INBOX_NOTE_TITLE + '」笔记'];
   parts.push(st.lastPullAt ? '上次拉取：' + fmtTime(st.lastPullAt) : '尚未拉取过');
   if (extra && typeof extra.added === 'number') parts.push('本次新增 ' + extra.added + ' 条');
@@ -774,6 +793,7 @@ async function doPullInbox() {
     const r = await pullInboxMessages();
     if (!r.ok) {
       try { await writeInboxState({ ...r.state, lastPullError: r.reason || '拉取失败' }); } catch (_) { /* 忽略 */ }
+      syncInboxNoteId(r.state);
       showMsgTip(r.reason || '拉取失败', true);
       await refreshInboxButton();
       return r;
@@ -814,6 +834,7 @@ async function doPullInbox() {
     notesCache = snapshot;
 
     nextState.noteId = note.id;
+    syncInboxNoteId(nextState); // 与状态写入同步更新内存标识，renderList 立即隐藏消息箱条目
     for (const it of r.items) if (!nextState.pulledIds.includes(it.id)) nextState.pulledIds.push(it.id);
     nextState.lastPullAt = Date.now();
     nextState.lastPullError = '';
@@ -837,7 +858,36 @@ async function doPullInbox() {
   }
 }
 
-onClick('msgBtn', () => { void pullInbox(); });
+// 消息视图隔离：左侧页签列表永远不含消息箱，唯一入口是 #msgBtn。
+// 不在消息视图 → 拉取最新消息并 selectNote 切到消息箱笔记；
+// 已在消息视图 → 只拉取刷新（doPullInbox 已在当前编辑区追加并恢复光标，不重复切换、不丢未保存编辑）。
+let msgBtnBusy = false;
+onClick('msgBtn', async () => {
+  if (msgBtnBusy) return;
+  msgBtnBusy = true;
+  const btn = $('msgBtn');
+  if (btn) btn.disabled = true;
+  const wasInboxView = !!(inboxNoteId && currentId === inboxNoteId);
+  try {
+    const r = await pullInbox();
+    let st = null;
+    try { st = await readInboxState(); } catch (_) { /* 沿用内存标识 */ }
+    syncInboxNoteId(st);
+    const targetId = (st && st.noteId) || inboxNoteId;
+    const target = targetId ? notesCache[targetId] : null;
+    if (wasInboxView) return; // 已在消息视图：仅刷新内容，不重复切换
+    if (target && !target.deleted) {
+      await selectNote(target.id);
+    } else if (!r || !r.ok) {
+      showMsgTip('暂无消息箱内容，且拉取失败：' + ((r && r.reason) || '未知错误'), true);
+    }
+  } catch (e) {
+    showMsgTip('打开消息箱失败：' + ((e && e.message) || e), true);
+  } finally {
+    msgBtnBusy = false;
+    if (btn) btn.disabled = false;
+  }
+});
 
 onClick('menuLog', async () => {
   $('menu').hidden = true;
@@ -927,10 +977,13 @@ async function renderSnapList(s, list) {
           + (r.tombstoned ? `，删除回退后新建的 ${r.tombstoned} 条` : ''));
         // 回退已替换本地 notes：刷新内存缓存与列表，让编辑区立即反映新状态
         notesCache = await getNotes();
+        try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
         renderList($('search').value);
         if (currentId && notesCache[currentId]) await selectNote(currentId);
         else {
-          const notes = Object.values(notesCache).sort((a, b) => b.updatedAt - a.updatedAt);
+          const notes = Object.values(notesCache)
+            .filter((n) => n && !n.deleted && !isInboxNote(n))
+            .sort((a, b) => b.updatedAt - a.updatedAt);
           if (notes.length) await selectNote(notes[0].id);
         }
       } catch (err) {
@@ -962,6 +1015,19 @@ function showLogTip(text, err) {
 // 多窗口：本地 notes 变化则刷新列表（同步内存缓存，不重载荷当前正在编辑的内容）
 onNotesChanged((newVal) => {
   notesCache = newVal || {};
+  // 同步当前笔记引用：别的窗口/外部写入替换 notes 时，persist() 不能继续用旧对象
+  // 把新内容覆写回去；编辑区与外来正文确有差异且无待保存输入时同步显示
+  const cur = currentId && notesCache[currentId];
+  if (cur) {
+    const rawCur = cur.content || '';
+    const rawEditor = editor.getContent();
+    currentNote = cur;
+    if (rawCur !== rawEditor && !persistTimer) {
+      const incoming = sanitizeContent(rawCur, { thumbImg: true });
+      const shown = sanitizeContent(rawEditor, { thumbImg: true });
+      if (incoming !== shown) editor.load(incoming);
+    }
+  }
   renderList($('search').value);
 });
 
@@ -993,6 +1059,8 @@ onNotesChanged((newVal) => {
   } catch (_) { /* 同上 */ }
   await loadSettings();
   notesCache = await getNotes();
+  // 尽早同步消息箱标识：启动阶段 pullSync 的回调可能先触发 renderList
+  try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略：按标题+标记兜底 */ }
   // 启动时清洗全部笔记内容（历史脏内容/外来浮层自动修复），有改动则落盘
   let dirty = false;
   for (const n of Object.values(notesCache)) {
@@ -1065,7 +1133,13 @@ onNotesChanged((newVal) => {
     for (const id of dead) delete notesCache[id];
     await chrome.storage.local.set({ notes: { ...notesCache } });
   }
-  const notes = Object.values(notesCache).sort((a, b) => b.updatedAt - a.updatedAt);
+  // 启动默认视图：消息箱是独立视图，只从 #msgBtn 进入；即使上次关闭时停在消息箱，
+  // 打开扩展也不得直接显示消息内容。优先选最近编辑的普通笔记；没有则新建空笔记。
+  // 这里不额外写盘/推送，沿用 selectNote 的既有语义。
+  try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
+  const notes = Object.values(notesCache)
+    .filter((n) => n && !n.deleted && !isInboxNote(n))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (notes.length === 0) await newNote();
   else await selectNote(notes[0].id);
   // 消息箱：清理旧消息面板遗留键并刷新按钮提示
