@@ -800,9 +800,13 @@ function renderInboxView() {
   const entries = parseInboxEntries(html);
   const countEl = $('inboxCount');
   if (countEl) countEl.textContent = entries.filter((e) => e.kind === 'message').length + ' 条';
-  // 清理已不存在的展开态，避免拉取/删除后内存残留
+  // 清理已不存在的展开态/编辑态，避免拉取/删除后内存残留
   const liveIds = new Set(entries.filter((e) => e.kind === 'message').map((e) => e.id));
   for (const id of Array.from(inboxExpanded)) if (!liveIds.has(id)) inboxExpanded.delete(id);
+  if (inboxEditingId && !liveIds.has(inboxEditingId)) inboxEditingId = '';
+  // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/写盘失败回滚不得吞掉用户输入
+  const oldEdit = inboxEditingId ? list.querySelector('.inbox-edit-area') : null;
+  const draftHtml = oldEdit ? oldEdit.innerHTML : null;
   renderInboxEntries(list, entries, {
     expandedIds: inboxExpanded,
     editingId: inboxEditingId,
@@ -812,6 +816,10 @@ function renderInboxView() {
     onSaveEdit: (id, editEl) => void saveInboxEdit(id, editEl),
     onDelete: (id) => void deleteInboxEntry(id),
   });
+  if (draftHtml !== null && inboxEditingId) {
+    const newEdit = list.querySelector('.inbox-edit-area');
+    if (newEdit) newEdit.innerHTML = draftHtml;
+  }
 }
 
 function toggleInboxEntry(id) {
