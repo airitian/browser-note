@@ -507,7 +507,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.5';
+document.title = '浏览器笔记 v0.6.6';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -795,7 +795,7 @@ function showMsgTip(text, isFail) {
   showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
 }
 
-// ===== 消息折叠列表独立展示层（v0.6.5）=====
+// ===== 消息折叠列表独立展示层（v0.6.6）=====
 // 折叠态/分组态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
 // 因此既能经 sanitizeContent / 七牛同步 / GitHub 备份，又不会保存一次就散架。
 function renderInboxView() {
