@@ -43,6 +43,8 @@ let inboxOpen = false;     // 是否处于消息折叠列表视图（#inboxPane 
 const inboxExpanded = new Set(); // 折叠列表展开态按 msg id 记忆，拉取刷新后保留
 let inboxEditingId = '';   // 就地编辑中的 msg id（空串表示无编辑态）
 let inboxDraft = null;     // 编辑草稿 HTML（仅内存）：筛选/折叠把编辑行暂时隐藏也不丢输入
+let inboxDeleteConfirmId = ''; // 行内二次确认中的 msg id（空串表示无）
+let inboxDeleteTimer = 0;      // 确认态自动还原定时器（4 秒）
 // 分组筛选与折叠（全部仅内存）：分组只影响展示层排序/归类，不写进笔记，也不改编辑/删除定位
 let inboxGroupFilter = '全部';
 let inboxSubFilter = '全部';
@@ -57,7 +59,7 @@ function setInboxView(open) {
   const bar = $('toolbar');
   if (pane) pane.hidden = !inboxOpen;
   if (ed) ed.hidden = inboxOpen;
-  // v0.6.8 精简单视图：消息视图下整条工具栏隐藏（返回/搜索/保存/文章/菜单均不显示）
+  // v0.6.9 精简单视图：消息视图下整条工具栏隐藏（返回/搜索/保存/文章/菜单均不显示）
   if (bar) bar.hidden = inboxOpen;
   if (inboxOpen) {
     $('menu').hidden = true;
@@ -67,6 +69,10 @@ function setInboxView(open) {
     inboxEditingId = '';
     inboxDraft = null;
   }
+  // 离开消息视图时一并清掉删除确认态
+  clearTimeout(inboxDeleteTimer);
+  inboxDeleteTimer = 0;
+  inboxDeleteConfirmId = '';
 }
 
 // 消息箱笔记判定：以状态里的 noteId 为唯一权威，避免仅凭标题误隐藏用户自建的同名笔记。
@@ -511,7 +517,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.8';
+document.title = '浏览器笔记 v0.6.9';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -788,7 +794,7 @@ async function openArticle(key, fallbackTitle) {
 //   persist() → 拉取 → persist() → 追加 → editor.load() + 恢复光标 → 写 storage → 写状态。
 // 源头仓库只读：本模块只发 GET，扩展永不写 muse-messages。
 
-function showMsgTip(text, isFail) {
+function showMsgTip(text, isFail, ms) {
   const tip = $('msgTip');
   if (!tip) return;
   if (!text) { tip.hidden = true; return; }
@@ -796,10 +802,11 @@ function showMsgTip(text, isFail) {
   tip.className = 'msg-tip' + (isFail ? ' fail' : '');
   tip.hidden = false;
   clearTimeout(showMsgTip._t);
-  showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
+  const ttl = Number.isFinite(ms) && ms > 0 ? ms : (isFail ? 9000 : 6000);
+  showMsgTip._t = setTimeout(() => { tip.hidden = true; }, ttl);
 }
 
-// ===== 消息折叠列表独立展示层（v0.6.8）=====
+// ===== 消息折叠列表独立展示层（v0.6.9）=====
 // 折叠态/分组态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
 // 因此既能经 sanitizeContent / 七牛同步 / GitHub 备份，又不会保存一次就散架。
 function renderInboxView() {
@@ -825,6 +832,9 @@ function renderInboxView() {
   const liveIds = new Set(entries.filter((e) => e.kind === 'message').map((e) => e.id));
   for (const id of Array.from(inboxExpanded)) if (!liveIds.has(id)) inboxExpanded.delete(id);
   if (inboxEditingId && !liveIds.has(inboxEditingId)) { inboxEditingId = ''; inboxDraft = null; }
+  if (inboxDeleteConfirmId && !liveIds.has(inboxDeleteConfirmId)) {
+    clearTimeout(inboxDeleteTimer); inboxDeleteTimer = 0; inboxDeleteConfirmId = '';
+  }
   for (const g of Array.from(inboxCollapsedGroups)) if (!sum.groups.some((x) => x.key === g)) inboxCollapsedGroups.delete(g);
   for (const s of Array.from(inboxCollapsedSubs)) {
     const sub = s.split('/')[1] || '';
@@ -870,7 +880,9 @@ function renderInboxView() {
     onEdit: (id) => { inboxEditingId = id; inboxDraft = null; renderInboxView(); },
     onCancelEdit: () => { inboxEditingId = ''; inboxDraft = null; renderInboxView(); },
     onSaveEdit: (id, editEl) => void saveInboxEdit(id, editEl),
-    onDelete: (id) => void deleteInboxEntry(id),
+    onDelete: (id) => void handleInboxDeleteClick(id),
+    onCancelDelete: () => { clearTimeout(inboxDeleteTimer); inboxDeleteTimer = 0; inboxDeleteConfirmId = ''; renderInboxView(); },
+    confirmDeleteId: inboxDeleteConfirmId,
   });
   // 编辑行被筛选/折叠暂时隐藏时保留草稿，重新可见后回填
   if (inboxEditingId && inboxDraft !== null) {
@@ -917,13 +929,29 @@ async function saveInboxEdit(id, editEl) {
   showMsgTip('已保存编辑');
 }
 
+// 行内二次确认（v0.6.9）：第一次点「删除」只把该条按钮换成「取消 / 确认删除」，
+// 4 秒无操作自动还原；不再弹原生 confirm 大框。再点「确认删除」才执行真正删除。
+function handleInboxDeleteClick(id) {
+  if (inboxDeleteConfirmId !== id) {
+    inboxDeleteConfirmId = id;
+    clearTimeout(inboxDeleteTimer);
+    inboxDeleteTimer = setTimeout(() => {
+      inboxDeleteTimer = 0;
+      inboxDeleteConfirmId = '';
+      renderInboxView();
+    }, 4000);
+    renderInboxView();
+    return;
+  }
+  clearTimeout(inboxDeleteTimer);
+  inboxDeleteTimer = 0;
+  inboxDeleteConfirmId = '';
+  void deleteInboxEntry(id);
+}
+
 async function deleteInboxEntry(id) {
   const note = currentId && notesCache[currentId];
   if (!note || !isInboxNote(note)) return;
-  const okDel = confirm('确定删除这条消息吗？\n\n'
-    + '· 将从消息箱笔记中整块移除，并标记为已删除，下次拉取不会复活\n'
-    + '· 删除后不可从列表恢复');
-  if (!okDel) return;
   const prev = note.content || '';
   const next = removeMessageBlock(prev, id);
   if (next === prev) { showMsgTip('未找到该消息块，未删除', true); return; }
@@ -960,7 +988,8 @@ async function deleteInboxEntry(id) {
   } catch (_) { /* 状态写失败不阻断删除，下次拉取墓碑扫描兜底 */ }
   if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
   renderInboxView();
-  showMsgTip('消息已删除，下次拉取不会复活（不可从列表恢复）');
+  // 删除提示只短暂展示 1.8 秒，不长时间挡住列表
+  showMsgTip('已删除，下次拉取不会复活', false, 1800);
 }
 
 async function refreshInboxButton(extra) {
