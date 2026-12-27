@@ -10,7 +10,7 @@ import {
   captureSelectionOffsets, restoreSelectionOffsets,
 } from '../lib/messages.js';
 import {
-  parseInboxEntries, htmlToLines, renderInboxEntries,
+  parseInboxEntries, htmlToLines, renderInboxEntries, renderInboxChips, summarizeInbox,
   replaceMessageBlockContent, removeMessageBlock,
 } from '../lib/inbox-view.js';
 import { fetchVideoNoteList, loadVideoNoteTitles, fetchVideoNote, renderArticleContent } from '../lib/articles.js';
@@ -42,6 +42,12 @@ let inboxNoteId = '';      // 消息箱笔记 id 的内存镜像（来自 messag
 let inboxOpen = false;     // 是否处于消息折叠列表视图（#inboxPane 可见、#editor 隐藏）
 const inboxExpanded = new Set(); // 折叠列表展开态按 msg id 记忆，拉取刷新后保留
 let inboxEditingId = '';   // 就地编辑中的 msg id（空串表示无编辑态）
+let inboxDraft = null;     // 编辑草稿 HTML（仅内存）：筛选/折叠把编辑行暂时隐藏也不丢输入
+// 分组筛选与折叠（全部仅内存）：分组只影响展示层排序/归类，不写进笔记，也不改编辑/删除定位
+let inboxGroupFilter = '全部';
+let inboxSubFilter = '全部';
+const inboxCollapsedGroups = new Set();
+const inboxCollapsedSubs = new Set();
 
 // 切入/切出消息折叠视图：独立展示层显隐，绝不把折叠态写进笔记 HTML。
 function setInboxView(open) {
@@ -55,6 +61,7 @@ function setInboxView(open) {
     renderInboxView();
   } else {
     inboxEditingId = '';
+    inboxDraft = null;
   }
 }
 
@@ -500,7 +507,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.4';
+document.title = '浏览器笔记 v0.6.5';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -788,8 +795,8 @@ function showMsgTip(text, isFail) {
   showMsgTip._t = setTimeout(() => { tip.hidden = true; }, isFail ? 9000 : 6000);
 }
 
-// ===== 消息折叠列表独立展示层（v0.6.4）=====
-// 折叠态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
+// ===== 消息折叠列表独立展示层（v0.6.5）=====
+// 折叠态/分组态只存内存 Set，笔记 HTML 仅保留 <!-- msg:id --> + 时间行 + 正文，
 // 因此既能经 sanitizeContent / 七牛同步 / GitHub 备份，又不会保存一次就散架。
 function renderInboxView() {
   const list = $('inboxList');
@@ -798,34 +805,70 @@ function renderInboxView() {
   if (note) currentNote = note;
   const html = (note && note.content) || (currentNote && currentNote.content) || '';
   const entries = parseInboxEntries(html);
+  const sum = summarizeInbox(entries);
+  // 筛选失效兜底：删除/编辑后对应类型已无条目，自动回到「全部」
+  if (inboxGroupFilter !== '全部' && !sum.groups.some((g) => g.key === inboxGroupFilter)) inboxGroupFilter = '全部';
+  if (inboxSubFilter !== '全部' && !sum.woolSubs.some((s) => s.key === inboxSubFilter)) inboxSubFilter = '全部';
+  if (inboxGroupFilter !== '羊毛') inboxSubFilter = '全部';
   const countEl = $('inboxCount');
-  if (countEl) countEl.textContent = entries.filter((e) => e.kind === 'message').length + ' 条';
-  // 清理已不存在的展开态/编辑态，避免拉取/删除后内存残留
+  if (countEl) {
+    let text = '共 ' + sum.total + ' 条';
+    if (sum.groups.length > 1) text += ' · ' + sum.groups.length + ' 组';
+    if (sum.woolSubs.length > 1) text += ' · 羊毛 ' + sum.woolSubs.length + ' 类';
+    countEl.textContent = text;
+  }
+  // 清理已不存在的展开态/编辑态/折叠态，避免拉取/删除后内存残留
   const liveIds = new Set(entries.filter((e) => e.kind === 'message').map((e) => e.id));
   for (const id of Array.from(inboxExpanded)) if (!liveIds.has(id)) inboxExpanded.delete(id);
-  if (inboxEditingId && !liveIds.has(inboxEditingId)) inboxEditingId = '';
-  // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/写盘失败回滚不得吞掉用户输入
+  if (inboxEditingId && !liveIds.has(inboxEditingId)) { inboxEditingId = ''; inboxDraft = null; }
+  for (const g of Array.from(inboxCollapsedGroups)) if (!sum.groups.some((x) => x.key === g)) inboxCollapsedGroups.delete(g);
+  for (const s of Array.from(inboxCollapsedSubs)) {
+    const sub = s.split('/')[1] || '';
+    if (!sum.woolSubs.some((x) => x.key === sub)) inboxCollapsedSubs.delete(s);
+  }
+  renderInboxChips($('inboxChips'), $('inboxSubChips'), entries, {
+    groupFilter: inboxGroupFilter,
+    subFilter: inboxSubFilter,
+    onFilterGroup: (key) => { inboxGroupFilter = key; inboxSubFilter = '全部'; renderInboxView(); },
+    onFilterSub: (key) => { inboxSubFilter = key; renderInboxView(); },
+  });
+  // 全量重建前暂存未保存草稿（仅内存，不写盘）：拉取刷新/筛选/折叠/写盘失败回滚都不得吞掉用户输入
   const oldEdit = inboxEditingId ? list.querySelector('.inbox-edit-area') : null;
-  const draftHtml = oldEdit ? oldEdit.innerHTML : null;
+  if (oldEdit) inboxDraft = oldEdit.innerHTML;
   renderInboxEntries(list, entries, {
     expandedIds: inboxExpanded,
     editingId: inboxEditingId,
+    groupFilter: inboxGroupFilter,
+    subFilter: inboxSubFilter,
+    collapsedGroups: inboxCollapsedGroups,
+    collapsedSubs: inboxCollapsedSubs,
+    onToggleGroup: (key) => {
+      if (inboxCollapsedGroups.has(key)) inboxCollapsedGroups.delete(key);
+      else inboxCollapsedGroups.add(key);
+      renderInboxView();
+    },
+    onToggleSub: (key) => {
+      if (inboxCollapsedSubs.has(key)) inboxCollapsedSubs.delete(key);
+      else inboxCollapsedSubs.add(key);
+      renderInboxView();
+    },
     onToggle: toggleInboxEntry,
-    onEdit: (id) => { inboxEditingId = id; renderInboxView(); },
-    onCancelEdit: () => { inboxEditingId = ''; renderInboxView(); },
+    onEdit: (id) => { inboxEditingId = id; inboxDraft = null; renderInboxView(); },
+    onCancelEdit: () => { inboxEditingId = ''; inboxDraft = null; renderInboxView(); },
     onSaveEdit: (id, editEl) => void saveInboxEdit(id, editEl),
     onDelete: (id) => void deleteInboxEntry(id),
   });
-  if (draftHtml !== null && inboxEditingId) {
+  // 编辑行被筛选/折叠暂时隐藏时保留草稿，重新可见后回填
+  if (inboxEditingId && inboxDraft !== null) {
     const newEdit = list.querySelector('.inbox-edit-area');
-    if (newEdit) newEdit.innerHTML = draftHtml;
+    if (newEdit) newEdit.innerHTML = inboxDraft;
   }
 }
 
 function toggleInboxEntry(id) {
   if (inboxExpanded.has(id)) {
     inboxExpanded.delete(id);
-    if (inboxEditingId === id) inboxEditingId = '';
+    if (inboxEditingId === id) { inboxEditingId = ''; inboxDraft = null; }
   } else {
     inboxExpanded.add(id);
   }
@@ -839,12 +882,13 @@ async function saveInboxEdit(id, editEl) {
   if (!lines.length) { showMsgTip('内容不能为空，已取消保存', true); return; }
   const prev = note.content || '';
   const next = replaceMessageBlockContent(prev, id, lines);
-  if (next === prev) { inboxEditingId = ''; renderInboxView(); return; }
+  if (next === prev) { inboxEditingId = ''; inboxDraft = null; renderInboxView(); return; }
   note.content = next;
   note.updatedAt = Date.now();
   notesCache[note.id] = note;
   currentNote = note;
   inboxEditingId = '';
+  inboxDraft = null;
   try {
     await chrome.storage.local.set({ notes: { ...notesCache } });
   } catch (e) {
@@ -875,6 +919,7 @@ async function deleteInboxEntry(id) {
   currentNote = note;
   inboxExpanded.delete(id);
   inboxEditingId = '';
+  inboxDraft = null;
   try {
     await chrome.storage.local.set({ notes: { ...notesCache } });
   } catch (e) {

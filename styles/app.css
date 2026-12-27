@@ -485,8 +485,8 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 }
 .msg-tip.fail { background: rgba(163, 45, 45, 0.94); }
 
-/* ===== 消息箱折叠列表（v0.6.3 独立展示层）=====
-   折叠态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
+/* ===== 消息箱折叠列表（v0.6.5：类型分组 + 羊毛二级类目 + 时间到秒）=====
+   折叠态/分组态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
    与 .articles-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
 .inbox-pane {
   flex: 1;
@@ -507,12 +507,139 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 }
 .inbox-title { font-size: 14px; font-weight: 600; flex: 1; }
 .inbox-count { font-size: 11px; color: #888780; }
-.inbox-list { flex: 1; overflow-y: auto; padding: 6px 12px 28px; }
-.inbox-item {
-  padding: 8px 6px;
+
+/* 一级 / 二级筛选 chips */
+.inbox-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 14px;
+  border-bottom: 0.5px solid #E2E0DA;
+  background: #FFFFFF;
+  flex: none;
+}
+.inbox-chips[hidden] { display: none; }
+.inbox-subchips {
+  gap: 5px;
+  padding: 5px 14px 6px;
+  background: #FBFAF8;
+}
+.inbox-chip {
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 0.5px solid #DDD9CE;
+  background: #FFFFFF;
+  color: #5F5E5A;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.inbox-chip:hover { border-color: #B4B2A9; color: #2C2C2A; }
+.inbox-chip.active {
+  background: #E8F1FA;
+  border-color: #185FA5;
+  color: #185FA5;
+  font-weight: 500;
+}
+.inbox-chip.sub {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 5px;
+  border-color: #E2E0DA;
+  color: #6B6A65;
+}
+.inbox-chip.sub.active {
+  background: #FFFFFF;
+  border-color: #185FA5;
+  color: #185FA5;
+}
+.inbox-chip.sub.warn.active {
+  border-color: #D9A321;
+  color: #9A6700;
+  background: #FFF9EC;
+}
+
+.inbox-list { flex: 1; overflow-y: auto; padding: 0 12px 28px; }
+.inbox-empty { padding: 28px 0; text-align: center; font-size: 12px; color: #888780; }
+
+/* 一级组：吸顶组头（34px，与二级头吸顶偏移配套） */
+.inbox-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 2px;
+  background: #FFFFFF;
   border-bottom: 0.5px solid #F1EFE8;
+  cursor: pointer;
+  user-select: none;
+}
+.inbox-group-name { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: #2C2C2A; }
+.inbox-group-count { font-size: 11px; color: #888780; }
+.inbox-group-meta { font-size: 11px; color: #B4B2A9; }
+.inbox-group-toggle { margin-left: auto; font-size: 11px; color: #888780; }
+.inbox-group-body { padding-bottom: 4px; }
+.inbox-group.collapsed .inbox-group-body { display: none; }
+
+/* 二级类目（仅羊毛）：吸顶在一级组头下方，竖条 + 中灰字，只有「限量」用琥珀强调 */
+.inbox-subgroup-head {
+  position: sticky;
+  top: var(--inbox-group-head-h, 34px);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 2px;
+  background: #FFFFFF;
+  border-bottom: 0.5px solid #F5F3EE;
+  cursor: pointer;
+  user-select: none;
+}
+.inbox-subgroup-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #5F5E5A;
+}
+.inbox-subgroup-name::before {
+  content: '';
+  width: 3px;
+  height: 10px;
+  border-radius: 1px;
+  background: #D3D1C7;
+}
+.inbox-subgroup.warn .inbox-subgroup-name { color: #9A6700; }
+.inbox-subgroup.warn .inbox-subgroup-name::before { background: #D9A321; }
+.inbox-subgroup-count { font-size: 10.5px; color: #B4B2A9; }
+.inbox-subgroup-toggle { margin-left: auto; font-size: 10.5px; color: #B4B2A9; }
+.inbox-subgroup-body { padding-bottom: 2px; }
+.inbox-subgroup.collapsed .inbox-subgroup-body { display: none; }
+
+.inbox-item {
+  padding: 7px 2px;
+  border-bottom: 0.5px solid #F1EFE8;
+  scroll-margin-top: 62px;
 }
 .inbox-item-time { font-size: 11px; color: #888780; line-height: 1.5; user-select: none; }
+.inbox-item-badge {
+  display: inline-block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  padding: 0 5px;
+  border: 0.5px solid #D3D1C7;
+  border-radius: 4px;
+  color: #5F5E5A;
+  background: #FBFAF8;
+}
 .inbox-item-title {
   font-size: 13px;
   font-weight: 500;
