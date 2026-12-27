@@ -184,7 +184,6 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   font-size: 13px;
 }
 .menu button:hover { background: #F1EFE8; }
-.menu-sep { height: 0.5px; background: #E2E0DA; margin: 4px 0; }
 .menu-info { font-size: 11px; color: #888780; padding: 6px 10px; }
 
 .menu-log {
@@ -468,20 +467,6 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   border-color: #185FA5;
 }
 .msg-btn:disabled { color: #B4B2A9; border-color: #D3D1C7; cursor: default; }
-.msg-badge {
-  position: absolute;
-  top: -5px;
-  right: -6px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 3px;
-  border-radius: 8px;
-  background: #D85A30;
-  color: #fff;
-  font-size: 11px;
-  line-height: 16px;
-  text-align: center;
-}
 /* 提示条：pointer-events:none 保证不挡编辑区点击；绝不设 display（[hidden] 防线） */
 .msg-tip {
   position: absolute;

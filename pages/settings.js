@@ -6,8 +6,7 @@ import {
 } from '../lib/github-backup.js';
 import { readLiveStatus } from '../lib/live.js';
 import {
-  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, readInboxStatusSummary,
-  cleanupLegacyKeys, MAX_AUTHOR,
+  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, cleanupLegacyKeys, MAX_AUTHOR,
 } from '../lib/messages.js';
 
 const $ = (id) => document.getElementById(id);
@@ -80,8 +79,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
   // GitHub 全量备份状态由 SW 写入，开着设置页也能实时看到手动/每日结果
   if (changes.githubBackupStatus) renderGithubBackupStatus();
   if (changes.githubBackup) refreshGithubConfigForm();
-  // 消息箱状态由页面侧写入（messageInbox），开着设置页也能实时看到拉取结果
-  if (changes.messageInbox) renderMessagesStatus();
   // 实时通道状态（推送写入 / 拉取命中与否）
   if (changes.liveSyncStatus) renderLiveStatus();
 });
@@ -296,7 +293,6 @@ $('snapNow').onclick = async () => {
   renderGithubBackupStatus();
   renderLiveStatus();
   refreshMessagesForm();
-  renderMessagesStatus();
   // 旧消息面板（v0.5.x）遗留键下线后必须清掉，避免白占 storage.local 配额
   try { await cleanupLegacyKeys(); } catch (_) { /* 清理失败不影响设置页 */ }
 })();
@@ -550,33 +546,6 @@ async function refreshMessagesForm() {
   branch.value = cfg.branch || '';
 }
 
-async function renderMessagesStatus() {
-  const box = $('msgStatus');
-  if (!box) return;
-  let st = null;
-  try { st = await readInboxStatusSummary(); } catch (_) { /* 存储不可用：展示降级文案 */ }
-  box.hidden = false;
-  if (!st) {
-    box.className = 'snap-status';
-    box.textContent = '消息箱：读取状态失败。';
-    return;
-  }
-  const base = '消息箱（只读拉取）：已累加 ' + st.pulledCount + ' 条，已删墓碑 ' + st.deletedCount + ' 条。';
-  if (st.lastPullError) {
-    box.className = 'snap-status fail';
-    box.textContent = base + '上次拉取失败：' + st.lastPullError
-      + (/401|403|令牌/.test(st.lastPullError) ? '；请确认 PAT 已勾选该仓库 Contents 读权限' : '');
-    return;
-  }
-  if (!st.lastPullAt) {
-    box.className = 'snap-status';
-    box.textContent = base + '尚未拉取过：保存仓库后点笔记窗口工具栏的气泡图标即可拉取。';
-    return;
-  }
-  box.className = 'snap-status ok';
-  box.textContent = base + '上次拉取：' + absTime(st.lastPullAt) + '（' + relTime(st.lastPullAt) + '）。';
-}
-
 let msgSaveBusy = false;
 $('msgSaveConfig').onclick = async () => {
   if (msgSaveBusy) return;
@@ -595,10 +564,11 @@ $('msgSaveConfig').onclick = async () => {
     showMessagesTip('请先在上方保存 GitHub 备份配置（消息仓库复用其 PAT）', false);
     return;
   }
-  // Owner 留空 = 沿用备份仓库的 Owner（同账号下少填一个字段）
+  // Owner 留空 = 沿用备份仓库的 Owner；纯点号（. / ..）会被 URL 规范化吃掉一层路径
   const owner = ownerInput || backup.owner || '';
-  if (!owner || !repo || !/^[A-Za-z0-9_.-]+$/.test(owner) || !/^[A-Za-z0-9_.-]+$/.test(repo)) {
-    showMessagesTip('Owner / Repo 只能含字母、数字、点、下划线、连字符，且不能为空', false);
+  const nameOk = (v) => /^[A-Za-z0-9_.-]+$/.test(v) && !/^\.+$/.test(v);
+  if (!nameOk(owner) || !nameOk(repo)) {
+    showMessagesTip('Owner / Repo 只能含字母、数字、点、下划线、连字符，不能为空或纯点号', false);
     return;
   }
   if (branchInput && !/^[A-Za-z0-9._/-]+$/.test(branchInput)) {
@@ -606,35 +576,23 @@ $('msgSaveConfig').onclick = async () => {
     return;
   }
   msgSaveBusy = true;
-  // F5：`.` / `..` 及纯点号组合会被 URL 规范化吃掉一层路径（模块侧同样拒绝且不发请求）。
-  // 刻意放在守卫窗口【之后】：`let msgSaveBusy = false;` 到 `msgSaveBusy = true;` 之间
-  // 的前序逻辑保持与基线逐字一致（既有守卫位置不受本次修复影响）。
-  if (/^\.+$/.test(owner) || /^\.+$/.test(repo)) {
-    showMessagesTip('Owner / Repo 只能含字母、数字、点、下划线、连字符，且不能为空（也不能是 . 或 .. 这类纯点号）', false);
-    msgSaveBusy = false;
-    return;
-  }
   btn.disabled = true;
   try {
-    // validateMessagesRepo 内部已改为「非私有即抛错」：公开仓库一律拒绝保存
     const check = await validateMessagesRepo(backup.token, owner, repo);
     await saveMessagesConfig({ owner, repo, branch: branchInput || check.defaultBranch });
     showMessagesTip(`配置已保存（${check.fullName}，私有仓库，只读拉取）`, true);
   } catch (e) {
     const kind = e && e.kind;
     showMessagesTip(kind === 'auth'
-      ? '令牌失效或未授权该仓库（401/403）：请确认 fine-grained PAT 已勾选这个仓库的 Contents 读权限'
+      ? '令牌失效或未授权该仓库（401/403）：请确认 PAT 已勾选这个仓库的 Contents 读权限'
       : kind === 'private'
-        ? '该仓库不是私有仓库，已拒绝保存（行为变更：v0.6.0 起公开仓库不再允许保存）'
-        : kind === 'invalid-name'
-          ? '仓库所有者 / 仓库名非法（不能是 . 或 .. 这类纯点号），配置未保存'
-          : kind === 'network'
-            ? '校验失败：网络不可达，请稍后重试（配置未保存）'
-            : '校验失败：' + ((e && e.message) || e), false);
+        ? '该仓库不是私有仓库，已拒绝保存'
+        : kind === 'network'
+          ? '校验失败：网络不可达，请稍后重试（配置未保存）'
+          : '校验失败：' + ((e && e.message) || e), false);
   } finally {
     msgSaveBusy = false;
     btn.disabled = false;
     refreshMessagesForm();
-    renderMessagesStatus();
   }
 };
