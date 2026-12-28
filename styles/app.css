@@ -62,14 +62,6 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 /* 长按删除确认态：条目变红显示「删」，4 秒内再点一次才真正删除 */
 .note-item.del-confirm { background: #FCEBEB; border-left-color: #A32D2D; color: #A32D2D; font-weight: 700; }
 .note-item.del-confirm:hover { background: #F7D6D6; }
-.ni-title {
-  font-weight: 500;
-  font-size: 13px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ni-time { font-size: 11px; color: #888780; margin-top: 2px; }
 
 .new-btn {
   align-self: center;
@@ -680,65 +672,6 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 
 .inbox-list { flex: 1; overflow-y: auto; padding: 0 12px 28px; }
 .inbox-empty { padding: 28px 0; text-align: center; font-size: 12px; color: #888780; }
-
-/* 一级组：吸顶组头（34px，与二级头吸顶偏移配套） */
-.inbox-group-head {
-  position: sticky;
-  top: 0;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 2px;
-  background: #FFFFFF;
-  border-bottom: 0.5px solid #F1EFE8;
-  cursor: pointer;
-  user-select: none;
-}
-.inbox-group-name { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: #2C2C2A; }
-.inbox-group-count { font-size: 11px; color: #888780; }
-.inbox-group-meta { font-size: 11px; color: #B4B2A9; }
-.inbox-group-toggle { margin-left: auto; font-size: 11px; color: #888780; }
-.inbox-group-body { padding-bottom: 4px; }
-.inbox-group.collapsed .inbox-group-body { display: none; }
-
-/* 二级类目（仅羊毛）：吸顶在一级组头下方，竖条 + 中灰字，只有「限量」用琥珀强调 */
-.inbox-subgroup-head {
-  position: sticky;
-  top: var(--inbox-group-head-h, 34px);
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 2px;
-  background: #FFFFFF;
-  border-bottom: 0.5px solid #F5F3EE;
-  cursor: pointer;
-  user-select: none;
-}
-.inbox-subgroup-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: #5F5E5A;
-}
-.inbox-subgroup-name::before {
-  content: '';
-  width: 3px;
-  height: 10px;
-  border-radius: 1px;
-  background: #D3D1C7;
-}
-.inbox-subgroup.warn .inbox-subgroup-name { color: #9A6700; }
-.inbox-subgroup.warn .inbox-subgroup-name::before { background: #D9A321; }
-.inbox-subgroup-count { font-size: 10.5px; color: #B4B2A9; }
-.inbox-subgroup-toggle { margin-left: auto; font-size: 10.5px; color: #B4B2A9; }
-.inbox-subgroup-body { padding-bottom: 2px; }
-.inbox-subgroup.collapsed .inbox-subgroup-body { display: none; }
 
 .inbox-item {
   padding: 7px 2px;

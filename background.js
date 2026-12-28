@@ -1,8 +1,8 @@
 // 后台 service worker：工具栏点击 → 独立窗口管理（尺寸/位置记忆）+ 每日备份调度
 // 说明：MV3 弹窗（default_popup）既不能手动缩放、也无法偏移位置，因此默认入口
 // 改为独立窗口（chrome.windows.create type=popup）：可自由拖拽调整，位置可编程控制。
-import { getSettings, migrateStoredSettings } from './lib/storage.js';
-import { backupRecent, pushAll, createSnapshot, oneTimeWipe, awaitWipeIfRunning, WIPE_STAMP } from './lib/sync.js';
+import { getSettings } from './lib/storage.js';
+import { backupRecent, pushAll, createSnapshot, retryPendingPush } from './lib/sync.js';
 import { runFullBackup } from './lib/github-backup.js';
 
 const BIG_URL = chrome.runtime.getURL('pages/main.html?mode=window');
@@ -51,7 +51,7 @@ async function healWindowUrl(winId) {
   try {
     const tabs = await chrome.tabs.query({ windowId: winId });
     if (!tabs || !tabs.length) return;
-    const ours = tabs.some((t) => ((t.url || t.pendingUrl || '')).startsWith('chrome-extension://'));
+    const ours = tabs.some((t) => ((t.url || t.pendingUrl || '')).startsWith('chrome-extension://' + chrome.runtime.id + '/')); // 只认本扩展页，其他扩展 popup 不劫持
     if (ours) return;
     const tab = tabs.find((t) => t.active) || tabs[0];
     if (tab && tab.id != null) await chrome.tabs.update(tab.id, { url: BIG_URL });
@@ -68,14 +68,34 @@ function triggerWindowBackup(trigger) {
   catch (_) { /* 触发失败绝不影响窗口操作 */ }
 }
 
-async function openBigWindow(reset = false) {
+// 工具栏连点防重入：并发调用共享同一次开窗，避免开出两个笔记窗、一个成孤儿
+let openWinInFlight = null;
+function openBigWindow(reset = false) {
+  if (openWinInFlight) return openWinInFlight;
+  openWinInFlight = doOpenBigWindow(reset).finally(() => { openWinInFlight = null; });
+  return openWinInFlight;
+}
+
+async function doOpenBigWindow(reset = false) {
   if (reset) await chrome.storage.local.remove(BOUNDS_KEY);
   const bounds = await getBounds();
   const s = await chrome.storage.local.get(WINID_KEY);
   if (s[WINID_KEY] != null) {
     try {
       const w = await chrome.windows.get(s[WINID_KEY]);
-      if (w) {
+      // 窗口 ID 只保证单会话唯一：重启后可能被无关窗口复用。只复用 popup 类型
+      // 且 tab 不是明确的外站页面时才认领；普通浏览窗口绝不聚焦/导航劫持
+      let reusable = !!(w && w.type === 'popup');
+      if (reusable) {
+        const tabs = await chrome.tabs.query({ windowId: w.id });
+        const foreign = (tabs || []).some((t) => {
+          const u = t.url || t.pendingUrl || '';
+          return u && !u.startsWith('chrome-extension://') && u !== 'about:blank'
+            && !u.startsWith('chrome://newtab');
+        });
+        if (foreign) reusable = false;
+      }
+      if (w && reusable) {
         // reset 时把已开着的窗口直接拉回默认尺寸，而不是再开一个新窗
         await chrome.windows.update(w.id, reset
           ? { focused: true, width: bounds.width, height: bounds.height }
@@ -89,6 +109,8 @@ async function openBigWindow(reset = false) {
     } catch (_) {
       // 窗口已不存在
     }
+    // 记录失效（窗口不存在/被无关窗口复用）：清掉后走新建路径
+    try { await chrome.storage.local.remove(WINID_KEY); } catch (_) {}
   }
   const createOpts = {
     url: BIG_URL,
@@ -131,45 +153,29 @@ chrome.action.onClicked.addListener(() => { openBigWindow(false); });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
-  if (msg.type === 'open-big-window') openBigWindow(!!msg.reset);
   // 弹窗关闭时补推：SW 生命周期比 popup 长，防抖定时器被杀导致的最后一笔丢失
   if (msg.type === 'flush-sync') {
-    getSettings().then((s) => { if (s && s.ak) pushAll(s); }).catch(() => {});
+    // return true 保持通道：异步推送完成前 SW 不被回收，关窗补推不丢
+    getSettings()
+      .then(async (s) => { if (s && s.ak) await pushAll(s); })
+      .catch(() => {})
+      .finally(() => { try { sendResponse({ ok: true }); } catch (_) {} });
+    return true;
   }
   // 页面启动兜底（v0.5.22）：页面是最可靠的"用户回来了"信号，请 SW 重建
   // 可能丢失的 alarm 并补跑一次快照。只走后台链路，不在页面直接写云；
   // ensurePulled 闸门与 in-flight 守卫仍在 SW 内，安全语义不变
   if (msg.type === 'ensure-alarms') {
-    safeEnsureAlarm();
-    // 清空若正在飞行中，等它完成再补跑——否则会给"即将被清空的数据"做快照
-    const running = awaitWipeIfRunning();
-    if (running) running.then(() => ensureSnapshotFresh(), () => {});
-    else ensureSnapshotFresh();
-  }
-  // 一次性清空（P1 修复后）：本消息【只等待、不触发】——清空执行权只保留在
-  // onInstalled(reason=update)/onStartup 两个 SW 生命周期事件，页面加载不再
-  // 触发清空。旧语义"页面加载即触发一次 wipe 检查"是漏戳误清的放大面：
-  // 任一次页面加载读漏即清空当期活数据（QA 实证重载页 1/5 概率）。
-  // 现有清空正在飞行中（onStartup 刚启动的）→ 挂到同一个 promise 上等它完成
-  // 再回结果（共享 sync.js 的 in-flight 守卫，不会二次执行）；没有 → 直接回
-  // {wiped:false}。两种情况都 return true 保持消息通道，云端清理耗时期间
-  // SW 不被休眠杀掉；页面收到 { ok:false } 时按原样放行、下次重试。
-  // 注意（有意为之的语义改变）：过期戳的数据将存活到下次浏览器启动
-  // （onStartup）才清——宁可晚清，不可误清（k-wipe-race B4 场景相应改变）
-  if (msg.type === 'one-time-wipe') {
-    const running = awaitWipeIfRunning();
-    if (running) {
-      running.then(
-        (wiped) => { try { sendResponse({ ok: true, wiped: !!wiped, waited: true }); } catch (_) { /* 页面已关闭 */ } },
-        (e) => { try { sendResponse({ ok: false, error: String((e && e.message) || e) }); } catch (_) { /* 页面已关闭 */ } }
-      );
-    } else {
-      try { sendResponse({ ok: true, wiped: false, waited: false }); } catch (_) { /* 页面已关闭 */ }
-    }
+    // return true 保持通道，异步链跑完前 SW 不被回收
+    (async () => {
+      await safeEnsureAlarm();
+      await ensureSnapshotFresh();
+    })().catch(() => {})
+      .finally(() => { try { sendResponse({ ok: true }); } catch (_) {} });
     return true;
   }
   // GitHub 私有仓库全量备份（v0.5.23）：页面只发触发消息，Git Data 流程在 SW 执行。
-  // 与 one-time-wipe 同款异步响应通道——SW 在 sendResponse 前不会被回收，
+  // return true 保持异步响应通道——SW 在 sendResponse 前不会被回收，
   // 避免"关窗丢数据"；模块内单飞守卫让手动/每日同秒触发共享一次执行。
   // 失败一律在 github-backup.js 内写状态且不标日期，下次打开自动重试。
   if (msg.type === 'github-full-backup') {
@@ -238,6 +244,11 @@ async function syncThenCloseAppWindow(removedWinId) {
     if (settings && settings.ak) await pushAll(settings);
   } catch (_) { /* 同步失败也不阻断关窗 */ }
 
+  // 同步耗时期间用户可能新开了浏览窗口：remove 前复查，有 normal 窗口则不关笔记窗
+  try {
+    const nowWindows = await chrome.windows.getAll();
+    if ((nowWindows || []).some((w) => w && w.type === 'normal')) return;
+  } catch (_) { /* 复查失败按原路径继续关窗 */ }
   // 此处不再重复触发关窗备份：windows.remove(appId) 会再次进入 onRemoved，
   // 由上面 appId === removedWinId 分支统一收口，恰好一次
   try {
@@ -282,9 +293,24 @@ async function ensureAlarm() {
   if (!snap || snap.periodInMinutes !== 60) {
     await chrome.alarms.create('hourlySnapshot', { periodInMinutes: 60 });
   }
+  // 推送重试兜底 alarm：持久化 pending 存在且未达重试上限时按 nextAt 重建
+  // （页面内退避定时器随页面关闭消失，SW 靠这个 alarm 被唤醒补推；
+  // 已到期则立即补推一次，不等 alarm 的最小延迟）
+  try {
+    const r = await chrome.storage.local.get('pendingPushRetry');
+    const st = r.pendingPushRetry;
+    if (st && (st.full || (Array.isArray(st.ids) && st.ids.length))
+      && Number(st.attempt) <= 8) {
+      if (Number(st.nextAt) > Date.now()) {
+        await chrome.alarms.create('pushRetry', { when: Number(st.nextAt) });
+      } else {
+        void retryPendingPush().catch(() => {}); // nextAt 缺失/已到期都立即补推，关页后重试链不断
+      }
+    }
+  } catch (_) { /* 重试 alarm 重建失败下次唤醒再补 */ }
 }
 
-// 定时器 API 异常不能阻断清空/快照主流程，但必须留痕（不再是彻底静默）
+// 定时器 API 异常不能阻断快照主流程，但必须留痕（不再是彻底静默）
 async function safeEnsureAlarm() {
   try { await ensureAlarm(); }
   catch (e) { console.warn('[browser-note] 重建定时 alarm 失败：' + ((e && e.message) || e)); }
@@ -297,10 +323,9 @@ async function safeEnsureAlarm() {
 // 的在用 profile 走下方 getSnapshotSettings 的受限回退——解决"密钥只写在
 // gitignore 的 config.js、从没点过设置页保存 → 后台两条路径永远拿空配置"
 // 的静默失效（2026-10-15 用户报告）。
-// 旧端点迁移照旧（na0/旧域名不能带进快照链路）。
 async function getStoredSettings() {
   const r = await chrome.storage.local.get('settings');
-  return r.settings ? migrateStoredSettings(r.settings) : null;
+  return r.settings || null;
 }
 
 // 自动快照专用配置解析（v0.5.22）：
@@ -389,8 +414,7 @@ function runAutoSnapshot(trigger) {
 
 // 启动补跑：距上次快照 >50 分钟则立即补一份。定时 alarm 在浏览器关闭期间
 // 不触发，开机首次启动兜底（与 createSnapshot 内部闸门叠加，双保险）。
-// 放在 oneTimeWipe 之后调用——wipe 成功时本地已空，createSnapshot 自然跳过
-// （跳过原因同样写进 autoSnapshotStatus，不再无声无息）。
+// 跳过原因同样写进 autoSnapshotStatus，不再无声无息。
 async function ensureSnapshotFresh() {
   try {
     const r = await chrome.storage.local.get('lastSnapshotAt');
@@ -407,36 +431,17 @@ async function ensureSnapshotFresh() {
   }
 }
 
-// ===== 一次性彻底清空（v0.3.0 重置）：本地 + 云端全部数据 =====
-// 触发点 1：版本更新（reason=update）时自动执行——用户无感知，重载即生效
-// 触发点 2：每次浏览器启动（onStartup）兜底重试——防止 onInstalled 时断网导致清空失败
-// （P1 修复 2026-10-18：触发入口已收敛，执行权只剩以上两个 SW 生命周期事件。）
-// 原触发点 3（页面加载发 'one-time-wipe' 消息触发）已改为【只等待、不触发】：
-//   历史演进——2026-10-17 修启动竞态：页面自身不直跑 sync.js 的 oneTimeWipe
-//   （页面与 SW 各持一个模块实例，同时跑会并发双清空、交叉 remove(['notes'])）；
-//   2026-10-18 修漏戳误清（P1）：页面加载触发清空的路径整个移除——任一次页面
-//   加载读漏戳即清空当期活数据（QA 实证 1/5），现由消息处理器等待在途清空
-//   （见 onMessage 处注释），过期戳数据存活到下次浏览器启动才清，宁可晚清不可误清。
-// 全新安装（reason=install）不清云端：保留云端数据，重装后可恢复
-chrome.runtime.onInstalled.addListener(async (details) => {
+// 安装/更新/浏览器启动：重建 alarm + 快照补跑。
+// （v0.3.1 一次性清空机制已整套删除：重置早已完成，残留触发只剩误清风险）
+chrome.runtime.onInstalled.addListener(async () => {
   await safeEnsureAlarm();
-  try {
-    if (details.reason === 'update') {
-      await oneTimeWipe();
-    } else {
-      // 全新安装：只打版本戳，不清任何数据
-      const r = await chrome.storage.local.get('resetStamp');
-      if (r.resetStamp !== WIPE_STAMP) await chrome.storage.local.set({ resetStamp: WIPE_STAMP, resetStampAt: Date.now() });
-    }
-  } catch (_) {
-    // 云端清理失败：不落戳，onStartup / 下次开弹窗会重试
-  }
   await ensureSnapshotFresh();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  // 窗口 ID 跨浏览器重启可能被无关窗口复用，启动先清记录防劫持
+  try { await chrome.storage.local.remove(WINID_KEY); } catch (_) {}
   await safeEnsureAlarm();
-  try { await oneTimeWipe(); } catch (_) { /* 已打戳则无事发生；失败则下次重试 */ }
   await ensureSnapshotFresh();
 });
 
@@ -449,10 +454,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     await runAutoSnapshot('alarm');
     return;
   }
+  if (alarm.name === 'pushRetry') {
+    // 推送失败退避到期：SW 补推持久化 pending（页面开着时页面定时器可能
+    // 已先推成功，此时状态已清、retryPendingPush 直接返回 false）
+    await retryPendingPush().catch(() => {});
+    return;
+  }
   if (alarm.name !== 'dailyBackup') return;
   const s = await getSettings();
   if (s && s.ak) {
-    await backupRecent(s, 7);
-    await chrome.storage.local.set({ lastBackup: Date.now() });
+    // 只有真备份成功才落 lastBackup；跳过/失败不标戳，下次 alarm/启动补备
+    const ok = await backupRecent(s, 7).catch(() => false);
+    if (ok) await chrome.storage.local.set({ lastBackup: Date.now() });
   }
 });

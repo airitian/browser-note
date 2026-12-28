@@ -1,12 +1,12 @@
-import { getSettings, saveSettings } from '../lib/storage.js';
-import { pullSync, createSnapshot, listSnapshots, rollbackTo, addPendingSnapshot } from '../lib/sync.js';
+import { getSettings, saveSettings, cloudTargetKey, writeNotesMerged } from '../lib/storage.js';
+import { pullSync, createSnapshot, listSnapshots, rollbackTo, addPendingSnapshot, markLastPull, listDailyBackups, restoreDailyBackup } from '../lib/sync.js';
 import {
   getGithubBackupConfig, saveGithubBackupConfig, validateRepo,
-  getGithubBackupStatus, markGithubPullOk, requestFullBackup,
+  getGithubBackupStatus, markGithubPullOk, requestFullBackup, importFromGithubBackup,
 } from '../lib/github-backup.js';
 import { readLiveStatus } from '../lib/live.js';
 import {
-  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, cleanupLegacyKeys, MAX_AUTHOR,
+  getMessagesConfig, saveMessagesConfig, validateMessagesRepo, MAX_AUTHOR,
 } from '../lib/messages.js';
 
 const $ = (id) => document.getElementById(id);
@@ -26,6 +26,22 @@ function absTime(ts) {
   const d = new Date(ts);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// 快照/回退共用忙碌标志：防多个回退或回退与建快照并发交错
+let snapBusy = false;
+let snapRefreshSeq = 0; // 快照列表刷新序号：慢的旧结果不许盖掉新列表
+let saveSettingsBusy = false;
+
+// 落 lastPullAt 前校验当前配置指纹未变：保存 A 后又改存 B 时，A 的慢拉取
+// 成功不能给从未拉取过的 B 落闸门戳（否则推送可覆写 B 的索引）
+async function stampLastPullIfCurrent(s) {
+  try {
+    const cur = await getSettings();
+    if (cloudTargetKey(cur) !== cloudTargetKey(s)) return false;
+  } catch (_) { return false; }
+  await markLastPull(s); // 同时落目标指纹，ensurePulled 据此放行
+  return true;
 }
 
 function showSnapTip(text) {
@@ -136,12 +152,22 @@ function showGhBackupTip(text, ok = true) {
 
 // 令牌字段永不回显已存值：只填占位说明，留空保存即保持原令牌。
 // 明文 PAT 一旦渲染进 DOM（哪怕 type=password）就是多一个肩窥/截图外泄面。
-async function refreshGithubConfigForm() {
+let ghFormLoaded = null; // 上次回填的表单值，用于判断用户是否正在编辑
+async function refreshGithubConfigForm(force = false) {
   const owner = $('ghOwner');
   const repo = $('ghRepo');
   const deviceName = $('ghDeviceName');
   const token = $('ghToken');
   if (!owner || !repo || !deviceName || !token) return;
+  // 用户正在输入（聚焦/已改动/令牌框有内容）时，onChanged 触发的刷新不许覆盖
+  if (!force && ghFormLoaded) {
+    const focused = [owner, repo, deviceName, token].includes(document.activeElement);
+    const dirty = token.value !== ''
+      || owner.value !== ghFormLoaded.owner
+      || repo.value !== ghFormLoaded.repo
+      || deviceName.value !== ghFormLoaded.deviceName;
+    if (focused || dirty) return;
+  }
   let cfg;
   try {
     cfg = await getGithubBackupConfig();
@@ -150,6 +176,7 @@ async function refreshGithubConfigForm() {
   repo.value = cfg.repo || '';
   deviceName.value = cfg.deviceName || '';
   token.value = '';
+  ghFormLoaded = { owner: owner.value, repo: repo.value, deviceName: deviceName.value };
   token.placeholder = cfg.token ? '已配置，留空则不修改' : '粘贴 fine-grained PAT';
 }
 
@@ -205,8 +232,10 @@ async function renderGithubBackupStatus() {
 // 把 pending 条目标出来（「生效中」+ 回退按钮 title 说明），让用户知道
 // 它不是坏了，是云端 CDN 还在传播
 async function refreshSnapshots() {
+  const seq = ++snapRefreshSeq;
   const box = $('snapList');
   const s = await getSettings();
+  if (seq !== snapRefreshSeq) return; // 已有更新的刷新在途，旧结果丢弃
   if (!s.ak) {
     box.innerHTML = '<p class="hint">配置并保存七牛密钥后可用。</p>';
     return;
@@ -215,11 +244,13 @@ async function refreshSnapshots() {
   try {
     list = await listSnapshots(s);
   } catch (_) { /* listSnapshots 已内部容错，双保险 */ }
+  if (seq !== snapRefreshSeq) return;
   if (!list.length) {
     box.innerHTML = '<p class="hint">暂无快照。每小时自动保存一份，也可点上方按钮立即创建。</p>';
     return;
   }
   const pend = new Set((await chrome.storage.local.get('pendingSnapshots')).pendingSnapshots?.map((e) => e.at) || []);
+  if (seq !== snapRefreshSeq) return;
   box.innerHTML = '';
   for (const e of list.slice(0, 30)) {
     const row = document.createElement('div');
@@ -232,6 +263,7 @@ async function refreshSnapshots() {
     meta.textContent = `${e.auto ? '自动' : '手动'} · ${e.n} 条`;
     const btn = document.createElement('button');
     btn.textContent = '回退';
+    btn.disabled = snapBusy;
     if (pend.has(e.at)) {
       // 刚从 CDN 延迟期顶上的条目：按钮仍可点（rollbackTo 有下载重试），
       // 但明确告知生效窗口，失败时用户知道该等而不是重试
@@ -245,16 +277,25 @@ async function refreshSnapshots() {
         + '· 其他浏览器下次同步时会采用这个状态\n'
         + '· 回退后新建的笔记会被删除（以墓碑形式同步）');
       if (!ok) return;
-      btn.disabled = true;
+      if (snapBusy) return;
+      snapBusy = true;
+      // 禁用全部回退按钮 + 建快照按钮，防并发交错
+      box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      $('snapNow').disabled = true;
       try {
-        const r = await rollbackTo(s, e.at);
+        // 用最新 settings 而非渲染时闭包的旧配置（期间可能已换空间）
+        const cur = await getSettings();
+        if (!cur.ak) throw new Error('未配置七牛密钥');
+        const r = await rollbackTo(cur, e.at);
         if (r.safety) await addPendingSnapshot(r.safety); // 安全网快照也顶着延迟立即显示
         showSnapTip(`已回退：恢复 ${r.restored} 条`
           + (r.tombstoned ? `，删除回退后新建的 ${r.tombstoned} 条` : ''));
       } catch (err) {
         showSnapTip('回退失败：' + (err && err.message ? err.message : err));
       }
-      btn.disabled = false;
+      snapBusy = false;
+      $('snapNow').disabled = false;
+      box.querySelectorAll('button').forEach((b) => { b.disabled = false; });
       refreshSnapshots();
     };
     row.append(time, meta, btn);
@@ -263,6 +304,12 @@ async function refreshSnapshots() {
 }
 
 $('snapNow').onclick = async () => {
+  if (snapBusy) return;
+  snapBusy = true;
+  $('snapNow').disabled = true;
+  const box = $('snapList');
+  if (box) box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  try {
   const s = await getSettings();
   if (!s.ak) { showSnapTip('请先保存七牛密钥'); return; }
   try {
@@ -276,14 +323,21 @@ $('snapNow').onclick = async () => {
   } catch (err) {
     showSnapTip('创建失败：' + (err && err.message ? err.message : err));
   }
+  } catch (err) {
+    showSnapTip('创建失败：' + (err && err.message ? err.message : err));
+  } finally {
+    snapBusy = false;
+    $('snapNow').disabled = false;
+  }
   refreshSnapshots();
   renderAutoSnapStatus(); // 手动快照会更新 lastSnapshotAt，状态栏同步刷新
 };
 
 (async () => {
   const s = await getSettings();
-  $('ak').value = s.ak || '';
-  $('sk').value = s.sk || '';
+  // AK/SK 不回显明文到 DOM：留空=不修改已保存密钥（placeholder 已说明）
+  $('ak').value = ''; $('ak').placeholder = s.ak ? '已配置，留空不修改' : 'AccessKey';
+  $('sk').value = ''; $('sk').placeholder = s.sk ? '已配置，留空不修改' : 'SecretKey';
   $('bucket').value = s.bucket || '';
   $('domain').value = s.domain || '';
   $('region').value = s.region || 'z2';
@@ -294,13 +348,17 @@ $('snapNow').onclick = async () => {
   renderLiveStatus();
   refreshMessagesForm();
   // 旧消息面板（v0.5.x）遗留键下线后必须清掉，避免白占 storage.local 配额
-  try { await cleanupLegacyKeys(); } catch (_) { /* 清理失败不影响设置页 */ }
 })();
 
 $('saveSettings').onclick = async () => {
+  if (saveSettingsBusy) return;
+  saveSettingsBusy = true;
+  $('saveSettings').disabled = true;
+  try {
+  const prev = await getSettings();
   const s = {
-    ak: $('ak').value.trim(),
-    sk: $('sk').value.trim(),
+    ak: $('ak').value.trim() || prev.ak || '',
+    sk: $('sk').value.trim() || prev.sk || '',
     bucket: $('bucket').value.trim(),
     domain: $('domain').value.trim(),
     region: $('region').value,
@@ -315,8 +373,10 @@ $('saveSettings').onclick = async () => {
   if (s.ak) {
     try {
       const st = await pullSync(s);
-      if (st !== 'error') await chrome.storage.local.set({ lastPullAt: Date.now() });
-      else pullFailed = true;
+      if (st !== 'error') {
+        // 配置已被后续保存改掉时不落戳，避免给新空间伪造拉取证明
+        if (!(await stampLastPullIfCurrent(s))) pullFailed = true;
+      } else pullFailed = true;
     } catch (_) { pullFailed = true; /* 拉取失败不阻塞保存提示 */ }
   }
   const tip = $('saved');
@@ -324,8 +384,20 @@ $('saveSettings').onclick = async () => {
   // 只改颜色不碰 display：带 hidden 的元素被作者样式设 display 会整页黑屏
   tip.style.color = pullFailed ? '#A32D2D' : '';
   tip.hidden = false;
-  setTimeout(() => (tip.hidden = true), pullFailed ? 6000 : 1500);
+  clearTimeout(tip._hideTimer); // 连续保存时旧定时器不许提前隐藏新提示
+  tip._hideTimer = setTimeout(() => (tip.hidden = true), pullFailed ? 6000 : 1500);
   refreshSnapshots();
+  } catch (e) {
+    const tip = $('saved');
+    tip.textContent = '保存失败：' + ((e && e.message) || e);
+    tip.style.color = '#A32D2D';
+    tip.hidden = false;
+    clearTimeout(tip._hideTimer);
+    tip._hideTimer = setTimeout(() => (tip.hidden = true), 6000);
+  } finally {
+    saveSettingsBusy = false;
+    $('saveSettings').disabled = false;
+  }
 };
 
 // GitHub 配置独立保存按钮：独立校验，绝不走上方固定五字段的 saveSettings。
@@ -333,7 +405,12 @@ $('saveSettings').onclick = async () => {
 let ghSaveBusy = false;
 $('ghSaveConfig').onclick = async () => {
   if (ghSaveBusy) return;
+  ghSaveBusy = true; // busy 必须在第一个 await 前同步置位，防双击并发保存
   const btn = $('ghSaveConfig');
+  btn.disabled = true;
+  try { await ghSaveConfigInner(btn); } finally { ghSaveBusy = false; btn.disabled = false; }
+};
+async function ghSaveConfigInner(btn) {
   const token = $('ghToken').value.trim();
   const owner = $('ghOwner').value.trim();
   const repo = $('ghRepo').value.trim();
@@ -360,8 +437,6 @@ $('ghSaveConfig').onclick = async () => {
     showGhSavedTip(`设备名最长 ${MAX_AUTHOR} 个字符（当前 ${deviceName.length} 个），请缩短后再保存`, false);
     return;
   }
-  ghSaveBusy = true;
-  btn.disabled = true;
   try {
     const realToken = token || cur.token;
     const check = await validateRepo(realToken, owner, repo);
@@ -377,8 +452,7 @@ $('ghSaveConfig').onclick = async () => {
       try {
         const st = await pullSync(s);
         if (st !== 'error') {
-          await chrome.storage.local.set({ lastPullAt: Date.now() });
-          pulled = true;
+          pulled = await stampLastPullIfCurrent(s);
         }
       } catch (_) { /* 拉取异常按失败处理：不标戳 */ }
     }
@@ -397,12 +471,10 @@ $('ghSaveConfig').onclick = async () => {
           : '校验失败：' + ((e && e.message) || e);
     showGhSavedTip(msg, false);
   } finally {
-    ghSaveBusy = false;
-    btn.disabled = false;
-    refreshGithubConfigForm();
+    refreshGithubConfigForm(true); // 保存后强制回填并清令牌框
     renderGithubBackupStatus();
   }
-};
+}
 
 // ===== 复制令牌（供 Muse 推送端使用）=====
 // 设计约束（与 refreshGithubConfigForm 的注释同源，且更严格）：明文 PAT 一旦渲染
@@ -488,7 +560,20 @@ if (ghCopyBtn) {
   };
 }
 
+// 全量备份/导入/每日恢复互斥：并发会互相镜像中间态或交错合并
+let dataBusy = false;
+function setDataBusy(v) {
+  dataBusy = v;
+  for (const id of ['ghBackupNow', 'ghImportNow', 'dailyListBtn', 'dailyRestoreBtn', 'ghImportSafetyBtn']) {
+    const el = $(id); if (el) el.disabled = v;
+  }
+}
 $('ghBackupNow').onclick = async () => {
+  if (dataBusy) return;
+  setDataBusy(true); // busy 先置位，防双击双备份
+  try { await ghBackupNowInner(); } finally { setDataBusy(false); }
+};
+async function ghBackupNowInner() {
   const btn = $('ghBackupNow');
   let cfg;
   try {
@@ -512,7 +597,10 @@ $('ghBackupNow').onclick = async () => {
       showGhBackupTip('七牛拉取失败，已暂停备份（本地视图可能不完整）', false);
       return;
     }
-    await chrome.storage.local.set({ lastPullAt: Date.now() });
+    if (!(await stampLastPullIfCurrent(s))) {
+      showGhBackupTip('七牛配置已变更，已暂停备份，请重新保存配置后再试', false);
+      return;
+    }
     await markGithubPullOk();
     const r = await requestFullBackup('manual');
     showGhBackupTip(r && r.ok
@@ -521,10 +609,9 @@ $('ghBackupNow').onclick = async () => {
   } catch (e) {
     showGhBackupTip('备份失败：' + ((e && e.message) || e), false);
   } finally {
-    btn.disabled = false;
     renderGithubBackupStatus();
   }
-};
+}
 
 // ===== GitHub 消息仓库（消息箱 · v0.6.0 只读拉取）=====
 // 令牌复用上方备份配置，仓库独立：这里只存 owner/repo/branch，走独立 storage key，
@@ -534,22 +621,36 @@ function showMessagesTip(text, ok = true) {
   flashGhTip($('msgSavedTip'), text, ok);
 }
 
-async function refreshMessagesForm() {
+let msgFormLoaded = null; // 上次回填值，判断用户是否正在编辑（与 GitHub 表单同口径）
+async function refreshMessagesForm(force = false) {
   const owner = $('msgOwner');
   const repo = $('msgRepo');
   const branch = $('msgBranch');
   if (!owner || !repo || !branch) return;
+  if (!force && msgFormLoaded) {
+    const focused = [owner, repo, branch].includes(document.activeElement);
+    const dirty = owner.value !== msgFormLoaded.owner
+      || repo.value !== msgFormLoaded.repo
+      || branch.value !== msgFormLoaded.branch;
+    if (focused || dirty) return; // 正在输入时不许回填覆盖
+  }
   let cfg;
   try { cfg = await getMessagesConfig(); } catch (_) { return; }
   owner.value = cfg.owner || '';
   repo.value = cfg.repo || '';
   branch.value = cfg.branch || '';
+  msgFormLoaded = { owner: owner.value, repo: repo.value, branch: branch.value };
 }
 
 let msgSaveBusy = false;
 $('msgSaveConfig').onclick = async () => {
   if (msgSaveBusy) return;
+  msgSaveBusy = true; // busy 先置位，防双击并发
   const btn = $('msgSaveConfig');
+  btn.disabled = true;
+  try { await msgSaveConfigInner(btn); } finally { msgSaveBusy = false; btn.disabled = false; }
+};
+async function msgSaveConfigInner(btn) {
   const ownerInput = $('msgOwner').value.trim();
   const repo = $('msgRepo').value.trim();
   const branchInput = $('msgBranch').value.trim();
@@ -575,8 +676,6 @@ $('msgSaveConfig').onclick = async () => {
     showMessagesTip('分支名只能含字母、数字、点、下划线、连字符与斜杠', false);
     return;
   }
-  msgSaveBusy = true;
-  btn.disabled = true;
   try {
     const check = await validateMessagesRepo(backup.token, owner, repo);
     await saveMessagesConfig({ owner, repo, branch: branchInput || check.defaultBranch });
@@ -591,8 +690,99 @@ $('msgSaveConfig').onclick = async () => {
           ? '校验失败：网络不可达，请稍后重试（配置未保存）'
           : '校验失败：' + ((e && e.message) || e), false);
   } finally {
-    msgSaveBusy = false;
-    btn.disabled = false;
-    refreshMessagesForm();
+    refreshMessagesForm(true); // 保存后强制回填
   }
+}
+
+// ===== GitHub 备份导入恢复 =====
+$('ghImportNow').onclick = async () => {
+  if (dataBusy) return;
+  const tip = $('ghImportTip');
+  if (!confirm('从 GitHub 备份仓库导入恢复？将先建安全快照，再合并（不覆盖本地较新内容）。')) return;
+  setDataBusy(true); tip.hidden = false; tip.textContent = '导入中…';
+  try {
+    const r = await importFromGithubBackup();
+    tip.textContent = r.ok ? `导入完成：新增 ${r.added}、更新 ${r.updated}、跳过 ${r.skipped}、原图 ${r.assets}` : ('导入失败：' + (r.reason || '未知原因'));
+  } catch (e) { tip.textContent = '导入失败：' + ((e && e.message) || e); }
+  finally { setDataBusy(false); }
+};
+
+// 导入前本地安全备份恢复入口：githubImportSafetyBackup 此前只写不读，
+// 导入出问题时用户在 UI 里找不到这份备份
+$('ghImportSafetyBtn').onclick = async () => {
+  if (dataBusy) return;
+  const tip = $('ghImportTip');
+  let bak = null;
+  try { bak = (await chrome.storage.local.get('githubImportSafetyBackup')).githubImportSafetyBackup; } catch (_) { /* 读不到按无备份 */ }
+  if (!bak || !bak.notes || !Object.keys(bak.notes).length) {
+    tip.hidden = false; tip.textContent = '没有导入前本地安全备份'; return;
+  }
+  const n = Object.keys(bak.notes).length;
+  if (!confirm(`恢复导入前安全备份（${absTime(bak.at || 0)}，${n} 篇）？将以备份版为准合并回本地，导入后的改动可能被覆盖。`)) return;
+  setDataBusy(true); tip.hidden = false; tip.textContent = '恢复中…';
+  try {
+    // updatedAt 推到现在，确保备份版在合并中胜出（真正的回滚语义）
+    const now = Date.now();
+    const notes = {};
+    for (const [id, note] of Object.entries(bak.notes)) {
+      if (note && typeof note === 'object') notes[id] = { ...note, updatedAt: now };
+    }
+    await writeNotesMerged(notes);
+    tip.textContent = `已恢复导入前安全备份（${Object.keys(notes).length} 篇），打开笔记页查看`;
+  } catch (e) { tip.textContent = '恢复失败：' + ((e && e.message) || e); }
+  finally { setDataBusy(false); }
+};
+
+// 清除七牛密钥：显式写空 ak/sk 停用同步（留空保存=保留旧值，无此入口同步关不掉）
+$('clearQiniuKeys').onclick = async () => {
+  if (saveSettingsBusy) return;
+  if (!confirm('清除七牛 AK/SK 并停用云同步？本地笔记保留，云端数据不动。')) return;
+  saveSettingsBusy = true;
+  try {
+    const prev = await getSettings();
+    await saveSettings({ ...prev, ak: '', sk: '' });
+    $('ak').value = ''; $('ak').placeholder = 'AccessKey';
+    $('sk').value = ''; $('sk').placeholder = 'SecretKey';
+    const tip = $('saved');
+    tip.textContent = '已清除密钥，云同步已停用';
+    tip.style.color = '';
+    tip.hidden = false;
+    clearTimeout(tip._hideTimer);
+    tip._hideTimer = setTimeout(() => (tip.hidden = true), 3000);
+    refreshSnapshots();
+  } catch (e) {
+    const tip = $('saved');
+    tip.textContent = '清除失败：' + ((e && e.message) || e);
+    tip.style.color = '#A32D2D'; tip.hidden = false;
+  } finally { saveSettingsBusy = false; }
+};
+
+// ===== 每日备份恢复（七牛 backups/<日期>.json）=====
+$('dailyListBtn').onclick = async () => {
+  if (dataBusy) return;
+  setDataBusy(true);
+  const tip = $('dailyTip'); tip.hidden = false; tip.textContent = '列举中…';
+  try {
+    const s = await getSettings();
+    const list = await listDailyBackups(s);
+    const sel = $('dailySel'); sel.innerHTML = '';
+    for (const b of list) { const o = document.createElement('option'); o.value = b.date; o.textContent = b.date; sel.appendChild(o); }
+    $('dailyRestoreBtn').disabled = !list.length;
+    tip.textContent = list.length ? `共 ${list.length} 份每日备份` : '暂无每日备份';
+  } catch (e) { tip.textContent = '列举失败：' + ((e && e.message) || e); }
+  finally { setDataBusy(false); if (!$('dailySel').options.length) $('dailyRestoreBtn').disabled = true; }
+};
+$('dailyRestoreBtn').onclick = async () => {
+  if (dataBusy) return;
+  const date = $('dailySel').value; const tip = $('dailyTip');
+  if (!date || !confirm(`恢复 ${date} 的每日备份？将先建安全快照，再合并恢复（不删除备份外笔记）。`)) return;
+  setDataBusy(true);
+  tip.hidden = false; tip.textContent = '恢复中…';
+  try {
+    const s = await getSettings();
+    const r = await restoreDailyBackup(s, date);
+    tip.textContent = `恢复完成：共 ${r.total} 篇，变更 ${r.changed} 篇`;
+    refreshSnapshots();
+  } catch (e) { tip.textContent = '恢复失败：' + ((e && e.message) || e); }
+  finally { setDataBusy(false); }
 };

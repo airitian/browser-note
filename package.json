@@ -1,7 +1,10 @@
 {
   "name": "browser-note-extension",
-  "version": "0.1.0",
+  "version": "0.7.9",
   "private": true,
   "type": "module",
-  "description": "本地优先 + 七牛云同步的 Chrome 笔记扩展（零构建原生 ESM）"
+  "description": "本地优先 + 七牛云同步的 Chrome 笔记扩展（零构建原生 ESM）",
+  "scripts": {
+    "check": "find . -path ./node_modules -prune -o -name '*.js' -print | sort | xargs -n1 node --check"
+  }
 }

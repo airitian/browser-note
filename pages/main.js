@@ -1,12 +1,12 @@
 import {
-  listNotes, getNote, getNotes, upsertNote, getSettings, onNotesChanged, writeNotesMerged,
+  getNote, getNotes, getSettings, onNotesChanged, writeNotesMerged,
 } from '../lib/storage.js';
 import { Editor, sanitizeContent, NOTE_IMG_STYLE } from '../lib/editor.js';
-import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchChangelog, maybeBackup, listSnapshots, rollbackTo, addPendingSnapshot } from '../lib/sync.js';
+import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchChangelog, maybeBackup, listSnapshots, rollbackTo, addPendingSnapshot, markLastPull } from '../lib/sync.js';
 import { markGithubPullOk, requestFullBackup } from '../lib/github-backup.js';
 import {
   readInboxState, writeInboxState, pullInboxMessages, buildMessageBlockHtml,
-  scanTombstones, filterNewItems, mergeInNoteIds, cleanupLegacyKeys, INBOX_NOTE_TITLE,
+  scanTombstones, filterNewItems, mergeInNoteIds, INBOX_NOTE_TITLE,
   markSupersededInHtml, captureSelectionOffsets, restoreSelectionOffsets,
 } from '../lib/messages.js';
 import {
@@ -78,6 +78,21 @@ let noteDeleteTimer = 0;
 let notePress = null;
 let suppressNoteClick = false;
 let deletingNoteId = '';
+let newNoteBusy = false;    // 新建防双击/防与 selectNote 并发抢视图
+let rollbackBusy = false;   // 回退全局忙碌：防多个回退并发交错
+let saveBtnBusy = false;    // 保存按钮防连点并发 pushAll
+let menuRefreshBusy = false; // 菜单刷新防与自动拉取并发
+
+// 无普通笔记的空状态：禁用标题/编辑区，避免用户往无主编辑区输入后静默丢失；
+// 点「+」新建或选中任意笔记时恢复可编辑
+function setEmptyState(empty) {
+  $('title').disabled = !!empty;
+  editor.el.contentEditable = empty ? 'false' : 'true';
+  if (empty) {
+    $('title').value = '';
+    editor.load('暂无笔记，点左上角 + 新建');
+  }
+}
 
 function clearNoteDeleteConfirm() {
   clearTimeout(noteDeleteTimer);
@@ -332,7 +347,9 @@ async function selectNote(id) {
   const seq = ++selectSeq;
   // 切换前先把旧笔记的未保存修改落盘（防抖定时器可能还没到时间），
   // 否则旧笔记的最近输入会丢——用户感知"刚输入的内容不见了"
-  if (currentId && currentNote && currentId !== id) await persist();
+  if (currentId && currentNote && currentId !== id) {
+    try { await persist(); } catch (e) { setStatus('error', '保存失败：' + (e.message || e)); }
+  }
   if (seq !== selectSeq) return;
   // 点左侧页签离开消息视图 → 恢复编辑区显示；消息视图本身由下方 setInboxView(true) 接管
   if (inboxOpen && id !== inboxNoteId) setInboxView(false);
@@ -347,13 +364,14 @@ async function selectNote(id) {
     if (seq !== selectSeq) return;
     // 取笔记期间旧笔记可能又有未保存输入（防抖计时中）：先落回旧笔记，再执行切换
     if (persistTimer) {
-      await persist();
+      try { await persist(); } catch (e) { setStatus('error', '保存失败：' + (e.message || e)); }
       if (seq !== selectSeq) return;
     }
   }
   if (!note) { renderList($('search').value); return; }
   currentId = id;
   currentNote = note;
+  setEmptyState(false);
   {
     $('title').value = currentNote.title || '';
     const raw = currentNote.content || '';
@@ -384,8 +402,15 @@ function blankNote(now) {
 }
 
 async function newNote() {
+  if (newNoteBusy) return;
+  newNoteBusy = true;
+  try {
+  // 取消在途的 selectNote，避免它晚返回把用户从新笔记拽回旧目标
+  selectSeq++;
   // 同上：新建前先保存旧笔记，防止防抖窗口内的输入丢失
-  if (currentId && currentNote) await persist();
+  if (currentId && currentNote) {
+    try { await persist(); } catch (e) { setStatus('error', '保存失败：' + (e.message || e)); }
+  }
   if (recordsOpen) closeRecords();
   if (noteDeleteConfirmId) clearNoteDeleteConfirm();
   setInboxView(false);
@@ -395,9 +420,12 @@ async function newNote() {
   notesCache[id] = note;
   currentId = id;
   currentNote = note;
+  setEmptyState(false);
   $('title').value = '';
   editor.load('');
-  renderList($('search').value);
+  // 清空搜索词：否则空标题新笔记被过滤掉，目录里看不到当前笔记
+  $('search').value = '';
+  renderList('');
   $('title').focus();
   // 立即落盘（合并写入：保留其他窗口刚写入的条目）
   notesCache = await writeNotesMerged(notesCache);
@@ -405,6 +433,9 @@ async function newNote() {
     try {
       await recordChange(settings, { t: now, id, title: '(新建)', action: '创建' });
     } catch (_) { /* 变更记录失败不影响新建 */ }
+  }
+  } finally {
+    newNoteBusy = false;
   }
 }
 
@@ -481,20 +512,36 @@ function schedulePersist() {
   }, 500);
 }
 
-async function persist() {
+// 编辑区内容转可保存内容：图片失败占位是纯展示层，绝不能存进正文；
+// 原图节点被隐藏保留在 DOM 里，这里剥掉占位并恢复原图样式再序列化
+function editorContentForSave() {
+  if (!editor.el.querySelector('.img-fallback')) return editor.getContent();
+  const clone = editor.el.cloneNode(true);
+  clone.querySelectorAll('.img-fallback').forEach((el) => el.remove());
+  clone.querySelectorAll('img[data-fallback-shown]').forEach((img) => {
+    img.removeAttribute('data-fallback-shown');
+    const prev = img.getAttribute('data-prev-display');
+    img.removeAttribute('data-prev-display');
+    if (prev) img.style.display = prev; else img.style.removeProperty('display');
+    if (!img.getAttribute('style')) img.removeAttribute('style');
+  });
+  return clone.innerHTML;
+}
+
+async function persist(force = false) {
   if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
-  if (!currentId || !currentNote || currentNote.deleted || notesCache[currentId]?.deleted) return;
+  if (!currentId || !currentNote || currentNote.deleted || notesCache[currentId]?.deleted) return false;
   // 整表保存不能越过未完成的删除写入，否则会用旧列表覆盖删除标记。
-  if (deletingNoteId) { schedulePersist(); return; }
+  if (deletingNoteId) { schedulePersist(); return false; }
   // 消息折叠视图下 #editor 隐藏、不承载权威内容；禁止整表写把消息箱覆盖成旧/空内容
-  if (inboxOpen) return;
+  if (inboxOpen) return false;
   const nextTitle = $('title').value;
-  const nextContent = editor.getContent();
+  const nextContent = editorContentForSave();
   // v0.7.3：没有实际改动的保存直接返回——不刷新 updatedAt、不整表写、不触发同步。
   // 历史问题：blur / 切笔记 / 刷新 / 关窗都会调用 persist()，旧版无条件把 updatedAt
   // 顶到当前时间 → 本机没编辑也比云端新 → 切回窗口 autoPullOnFocus 的 LWW
   // 永远拿不到另一台浏览器刚推上来的更新。
-  if (nextTitle === (currentNote.title || '') && nextContent === (currentNote.content || '')) return;
+  if (!force && nextTitle === (currentNote.title || '') && nextContent === (currentNote.content || '')) return false;
   currentNote.title = nextTitle;
   currentNote.content = nextContent;
   currentNote.updatedAt = Date.now();
@@ -503,13 +550,18 @@ async function persist() {
   // 最新）覆盖存储里的同 id 旧版，同时保留其他窗口新增/更新的条目，不再用旧快照整表覆盖
   notesCache = await writeNotesMerged(notesCache);
   if (settings && settings.ak) scheduleSync(currentId, settings, setStatus);
+  return true; // 供保存按钮判断是否真有改动，避免无改动也记假变更
   // 不在这里重排列表：编号按创建时间固定，输入过程中重渲染只会让编号无谓跳动
 }
 
 // 自动保存：停输 500ms 落本地 + 触发异步同步（最终态）
 editor.onChange(schedulePersist);
 $('title').addEventListener('input', schedulePersist);
-$('editor').addEventListener('blur', () => persist());
+// 非 await 的 persist 统一走这里：保存失败要提示，不能变成未处理 rejection
+function persistSafe(force = false) {
+  persist(force).catch((e) => setStatus('error', '保存失败：' + (e.message || e)));
+}
+$('editor').addEventListener('blur', persistSafe);
 // 通知后台 SW 立即补推（安全封装）。
 // 历史事故：扩展重载/更新后，残留旧页面的 chrome.runtime 已失效（Extension
 // context invalidated），此时 sendMessage 是【同步】抛异常——链上的 .catch(())
@@ -542,6 +594,17 @@ let autoPullBusy = false;
 let lastAutoPullAt = 0;
 const AUTO_PULL_MIN_GAP = 1500;
 
+// 拉取后统一刷新：更新缓存/列表，当前笔记有新版则重载编辑区。
+// 菜单手动刷新与切回窗口自动拉取共用，避免手动刷新后编辑区仍是旧正文反盖新版
+async function reloadAfterPull(beforeAt) {
+  notesCache = await getNotes();
+  renderList($('search').value);
+  const cur = currentId && notesCache[currentId];
+  if (cur && !cur.deleted && cur.updatedAt !== beforeAt) {
+    await selectNote(currentId);
+  }
+}
+
 async function autoPullOnFocus() {
   if (!settings || !settings.ak) return;             // 仅本地模式：无云端可拉
   if (autoPullBusy) return;
@@ -559,14 +622,7 @@ async function autoPullOnFocus() {
       setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
       return;
     }
-    notesCache = await getNotes();
-    renderList($('search').value);
-    const cur = currentId && notesCache[currentId];
-    if (cur && !cur.deleted && cur.updatedAt !== beforeAt) {
-      // 当前笔记有更新：重载编辑区让用户立刻看到另一浏览器改的内容。
-      // selectNote 对同一 id 不会再次 persist，安全。
-      await selectNote(currentId);
-    }
+    await reloadAfterPull(beforeAt);
   } catch (_) { /* 拉取异常不影响本地使用 */ }
   finally { autoPullBusy = false; }
 }
@@ -618,7 +674,8 @@ $('editor').addEventListener('paste', async (e) => {
         if (!file) break;
         // 行内只放缩略图；原图存独立键 img:<id>，点击时懒加载
         const thumb = await downscaleImage(file, PASTE_THUMB_EDGE);
-        const orig = await downscaleImage(file, PASTE_MAX_EDGE);
+        const orig = thumb ? await downscaleImage(file, PASTE_MAX_EDGE) : null;
+        if (!thumb || !orig) { showMsgTip('图片解码失败，未插入', true, 2500); return; }
         // 目的笔记已切换/已删除：放弃插入，也不写 img: 原图键（避免孤儿数据）
         if (!targetId || currentId !== targetId || !currentNote || currentNote.deleted) {
           showMsgTip('已切换笔记，粘贴的图片未插入', true, 2500);
@@ -643,7 +700,7 @@ $('editor').addEventListener('paste', async (e) => {
           img.alt = '';
           document.execCommand('insertHTML', false, img.outerHTML);
         }
-        persist();
+        persistSafe();
         return;
       }
     }
@@ -670,7 +727,7 @@ $('editor').addEventListener('paste', async (e) => {
       document.execCommand('insertText', false, text);
     }
   }
-  persist();
+  persistSafe();
 });
 
 // 粘贴 HTML 路径：sanitizeContent 清洗后保留字体样式插入。
@@ -694,8 +751,11 @@ function insertPastedHtml(cd) {
 function downscaleImage(file, maxEdge) {
   return new Promise((resolve) => {
     const reader = new FileReader();
+    // 解码/读取失败必须 resolve(null)：否则 await 永不返回，粘贴静默卡死
+    reader.onerror = () => resolve(null);
     reader.onload = () => {
       const img = new Image();
+      img.onerror = () => resolve(null);
       img.onload = () => {
         // 按最长边约束（截图常是细高图，旧版只限宽会漏掉高边导致体积爆炸）
         const longest = Math.max(img.width, img.height) || 1;
@@ -758,21 +818,24 @@ function placeCaretAtEnd(el) {
 }
 // 工具栏「代码」按钮：选中文字 → 包成代码块；无选中 → 插空代码块并把光标放进去（可直接粘贴代码）
 onClick('codeBtn', () => {
+  if (!currentId || !currentNote) { showMsgTip('暂无笔记，点左上角 + 新建', true); return; }
   const sel = window.getSelection();
   let selected = '';
   if (sel && sel.rangeCount && !sel.isCollapsed && editor.el.contains(sel.anchorNode)) {
     selected = sel.toString();
   }
   editor.el.focus();
+  const beforePres = new Set(editor.el.querySelectorAll('pre'));
   document.execCommand('insertHTML', false, codeBlockHtml(selected));
-  const pres = editor.el.querySelectorAll('pre');
-  const last = pres[pres.length - 1];
+  // 定位刚插入的 pre（不在插入前集合里），不是文档最后一个
+  const last = [...editor.el.querySelectorAll('pre')].find((el) => !beforePres.has(el))
+    || editor.el.querySelectorAll('pre')[editor.el.querySelectorAll('pre').length - 1];
   if (last) {
     const codeEl = last.querySelector('code') || last;
     if (!codeEl.textContent) codeEl.innerHTML = '<br>';
     placeCaretAtEnd(codeEl);
   }
-  persist();
+  persistSafe();
 });
 
 onClick('newBtn', () => { if (!deletingNoteId) return newNote(); });
@@ -789,16 +852,16 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault();
     // 消息折叠视图下 #editor 不是权威内容，禁用紧急清空以免误伤消息箱笔记
     if (inboxOpen || !currentId || !currentNote) return;
-    currentNote.content = '';
-    notesCache[currentId] = currentNote;
+    // 不先改 currentNote.content（会让脏检查判定无改动不落盘、刷新复活），
+    // 清空编辑区后 force 落盘
     editor.load('');
-    persist();
+    persistSafe(true);
     setStatus('local');
   }
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.5';
+document.title = '浏览器笔记 v0.7.9';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -882,14 +945,20 @@ function bindImageLightbox(container, onFallbackRemove) {
   container.addEventListener('error', (e) => {
     const img = e.target;
     if (!img || img.tagName !== 'IMG') return;
+    if (img.dataset.fallbackShown) return;
+    // 不替换原图节点：隐藏保留，persist 时剥占位恢复原图引用，避免占位文字污染正文、
+    // 原图引用丢失；用户点占位才真正连图一起删除
+    img.dataset.fallbackShown = '1';
+    img.dataset.prevDisplay = img.style.display || '';
+    img.style.display = 'none';
     const ph = document.createElement('div');
     ph.className = 'img-fallback';
     ph.textContent = '⚠ 图片加载失败 — 点此删除';
-    ph.onclick = () => { ph.remove(); if (onFallbackRemove) onFallbackRemove(); };
-    img.replaceWith(ph);
+    ph.onclick = () => { ph.remove(); img.remove(); if (onFallbackRemove) onFallbackRemove(); };
+    img.after(ph);
   }, true);
 }
-bindImageLightbox($('editor'), () => persist());
+bindImageLightbox($('editor'), persistSafe);
 
 // 链接点击 → 在浏览器新标签页打开（扩展弹窗/独立窗自身不会导航，必须显式走 chrome.tabs.create）
 // 与图片灯箱共用事件委托：图片由灯箱接管（本分支对 IMG target 直接跳过），链接由本分支打开。
@@ -928,7 +997,14 @@ setInterval(() => {
 }, 1000);
 
 onClick('saveBtn', async () => {
-  await persist();
+  if (saveBtnBusy) return;
+  saveBtnBusy = true;
+  $('saveBtn').disabled = true;
+  try {
+  if (!currentId || !currentNote) { showMsgTip('暂无笔记，点左上角 + 新建', true); return; }
+  if (inboxOpen) { showMsgTip('消息视图下无需保存', false, 1800); return; }
+  const changed = await persist();
+  if (!changed) { showMsgTip('无改动，未保存', false, 1800); return; }
   if (settings && settings.ak) {
     try {
       await recordChange(settings, {
@@ -941,6 +1017,12 @@ onClick('saveBtn', async () => {
     } catch (e) {
       setStatus('error', e.message);
     }
+  }
+  } catch (e) {
+    setStatus('error', '保存失败：' + (e.message || e));
+  } finally {
+    saveBtnBusy = false;
+    $('saveBtn').disabled = false;
   }
 });
 
@@ -970,22 +1052,46 @@ document.addEventListener('click', (e) => {
   }
 });
 onClick('menuReset', async () => {
-  // 默认入口即独立窗口：清掉记忆的尺寸/位置，当前窗口重置为默认 600×400
-  await chrome.storage.local.remove('windowBounds');
-  const w = await chrome.windows.getCurrent();
-  await chrome.windows.update(w.id, { width: 600, height: 400 });
+  try {
+    await chrome.storage.local.remove('windowBounds');
+    // 非独立窗口（普通标签页打开）绝不能缩放整个浏览器窗口，只清记忆尺寸
+    if (isStandalone) {
+      const w = await chrome.windows.getCurrent();
+      if (w && w.type === 'popup') {
+        await chrome.windows.update(w.id, { width: 600, height: 400 });
+        // update 会触发 background 的 onBoundsChanged（400ms 防抖）把新 bounds
+        // 写回，重置就白做了：等防抖落盘后再删一次
+        setTimeout(() => { chrome.storage.local.remove('windowBounds').catch(() => {}); }, 700);
+      }
+    }
+  } catch (e) {
+    setStatus('error', '重置窗口失败：' + (e.message || e));
+  }
   $('menu').hidden = true;
 });
 onClick('menuRefresh', async () => {
-  await persist();
-  if (settings && settings.ak) {
-    try {
-      await pullSync(settings, () => renderList($('search').value));
-    } catch (e) {
-      setStatus('error', e.message);
+  if (menuRefreshBusy || autoPullBusy) { $('menu').hidden = true; return; }
+  menuRefreshBusy = true;
+  autoPullBusy = true; // 与切回窗口自动拉取互斥，防两路 pullSync 并发
+  try {
+    await persist();
+    if (settings && settings.ak) {
+      try {
+        const beforeAt = currentId && notesCache[currentId] ? notesCache[currentId].updatedAt : 0;
+        const st = await pullSync(settings, () => renderList($('search').value));
+        // 拉取后重载当前笔记（与自动拉取共用），防旧正文反盖刚拉下的新版
+        if (st !== 'error') await reloadAfterPull(beforeAt);
+      } catch (e) {
+        setStatus('error', e.message);
+      }
     }
+  } catch (e) {
+    setStatus('error', '保存失败：' + (e.message || e));
+  } finally {
+    menuRefreshBusy = false;
+    autoPullBusy = false;
+    $('menu').hidden = true;
   }
-  $('menu').hidden = true;
 });
 
 // ===== 注册记录（原「文章」面板位置）=====
@@ -1196,7 +1302,13 @@ function openInboxRegForm(msgId) {
   } catch (_) { /* 聚焦失败不影响登记 */ }
 }
 
+const regSaveBusy = new Set(); // 登记/记录保存防连点：双击会按新建生成两条重复记录
 async function saveInboxReg(msgId) {
+  if (regSaveBusy.has('reg:' + msgId)) return;
+  regSaveBusy.add('reg:' + msgId);
+  try { await saveInboxRegInner(msgId); } finally { regSaveBusy.delete('reg:' + msgId); }
+}
+async function saveInboxRegInner(msgId) {
   const err = validateRegDraft(inboxRegDraft);
   if (err) {
     inboxRegError = err;
@@ -1215,12 +1327,13 @@ async function saveInboxReg(msgId) {
     };
   const r = await persistRegNoteNext((prev) => upsertRegisterRecordBlock(prev, rec));
   if (!r.ok) {
-    inboxRegError = '保存失败：' + r.error;
+    if (inboxRegFormId === msgId) inboxRegError = '保存失败：' + r.error;
     renderInboxView();
     showMsgTip('保存失败：' + r.error, true);
     return;
   }
-  resetInboxRegForm();
+  // 保存期间用户已打开另一条的登记表单时，不清掉新表单草稿
+  if (inboxRegFormId === msgId) resetInboxRegForm();
   renderInboxView();
   showMsgTip(existing ? '已保存修改' : '已记录到「注册记录」', false, 1800);
 }
@@ -1240,6 +1353,11 @@ async function unregisterByMsgId(msgId) {
 }
 
 async function saveRecordEdit(id) {
+  if (regSaveBusy.has('edit:' + id)) return;
+  regSaveBusy.add('edit:' + id);
+  try { await saveRecordEditInner(id); } finally { regSaveBusy.delete('edit:' + id); }
+}
+async function saveRecordEditInner(id) {
   const draft = recordEditDraft || { address: '', method: '' };
   const err = validateRegDraft(draft);
   if (err) {
@@ -1258,16 +1376,19 @@ async function saveRecordEdit(id) {
   const next = { ...rec, address: draft.address.trim(), method: draft.method };
   const r = await persistRegNoteNext((prev) => upsertRegisterRecordBlock(prev, next));
   if (!r.ok) {
-    recordEditError = '保存失败：' + r.error;
+    if (recordEditingId === id) recordEditError = '保存失败：' + r.error;
     renderRecords();
     showMsgTip('保存失败：' + r.error, true);
     return;
   }
   // 筛选中改了方式：改完的记录不再命中当前筛选时回到「全部」，避免看起来像被删了
   if (recordFilter !== '全部' && next.method !== recordFilter) recordFilter = '全部';
-  recordEditingId = '';
-  recordEditDraft = null;
-  recordEditError = '';
+  // 保存期间用户已打开另一条的编辑行时，不清掉新草稿
+  if (recordEditingId === id) {
+    recordEditingId = '';
+    recordEditDraft = null;
+    recordEditError = '';
+  }
   renderRecords();
   showMsgTip('已保存修改', false, 1800);
 }
@@ -1324,6 +1445,13 @@ async function jumpToInboxMessage(msgId) {
     showMsgTip('消息箱笔记已不存在，无法跳回来源消息', true);
     return;
   }
+  // 来源消息已被删除：明确提示，不切进消息箱让用户对着列表猜
+  const exists = parseInboxEntries(inboxNote.content || '')
+    .some((e) => e.kind === 'message' && e.id === msgId);
+  if (!exists) {
+    showMsgTip('来源消息已不在消息箱中（可能已被删除）', true);
+    return;
+  }
   closeRecords();
   inboxGroupFilter = '全部';
   inboxSubFilter = '全部';
@@ -1333,6 +1461,7 @@ async function jumpToInboxMessage(msgId) {
     const el = $('inboxList')
       && $('inboxList').querySelector('.inbox-item[data-msg-id="' + msgId + '"]');
     if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+    else showMsgTip('来源消息未能定位（可能已被删除）', true);
   } catch (_) { /* 定位失败不影响展开 */ }
 }
 
@@ -1503,8 +1632,8 @@ async function deleteInboxEntry(id) {
   notesCache[note.id] = note;
   currentNote = note;
   inboxExpanded.delete(id);
-  inboxEditingId = '';
-  inboxDraft = null;
+  // 只清被删条目自己的编辑态，另一条的未保存草稿不能被连带清掉
+  if (inboxEditingId === id) { inboxEditingId = ''; inboxDraft = null; }
   if (inboxRegFormId === id) resetInboxRegForm();
   try {
     // 合并写入（v0.7.5，走查第 2 条）：保留其他窗口新增/更新的笔记
@@ -1613,6 +1742,18 @@ async function doPullInbox() {
     if (Array.isArray(r.supersededIds) && r.supersededIds.length) {
       const mk = markSupersededInHtml(html, r.supersededIds);
       if (mk.marked.length) html = mk.html;
+      // v0.7.6：被更正的旧 id 入墓碑。只靠本次窗口内的 superseded 集合过滤时，
+      // 之后某次补拉若只含旧条目、不含更正条目（窗口错开），旧消息会作为
+      // 新消息复活；入 deletedIds 后 known 集合恒过滤。旧块保留在笔记里
+      // （已打标记），只是不再被当作新消息追加。
+      const sup = new Set(r.supersededIds);
+      nextState.pulledIds = nextState.pulledIds.filter((x) => !sup.has(x));
+      if (Array.isArray(nextState.inNoteIds)) {
+        nextState.inNoteIds = nextState.inNoteIds.filter((x) => !sup.has(x));
+      }
+      for (const sid of sup) {
+        if (!nextState.deletedIds.includes(sid)) nextState.deletedIds.push(sid);
+      }
     }
     const contentChanged = rebuilt || html !== prevContent;
 
@@ -1694,6 +1835,7 @@ onClick('msgBtn', async () => {
   const btn = $('msgBtn');
   if (btn) btn.disabled = true;
   const wasInboxView = !!(inboxNoteId && currentId === inboxNoteId);
+  const startId = currentId;
   try {
     const r = await pullInbox();
     let st = null;
@@ -1703,6 +1845,11 @@ onClick('msgBtn', async () => {
     const targetId = (st && st.noteId) || '';
     const target = targetId ? notesCache[targetId] : null;
     if (wasInboxView) return; // 已在消息视图：仅刷新内容，不重复切换
+    // 拉取是网络长耗时：期间用户已切到其他笔记则不强制拽回消息箱
+    if (currentId !== startId && currentId !== targetId) {
+      if (r && r.ok) showMsgTip('消息已拉取，点「消息」按钮查看', false, 2500);
+      return;
+    }
     if (target && !target.deleted) {
       await selectNote(target.id);
     } else if (!r || !r.ok) {
@@ -1716,7 +1863,9 @@ onClick('msgBtn', async () => {
   }
 });
 
+let menuLogSeq = 0; // 变更记录面板加载序号：慢的旧加载不许盖新打开的面板
 onClick('menuLog', async () => {
+  const seq = ++menuLogSeq;
   $('menu').hidden = true;
   const panel = $('menuLogPanel');
   panel.hidden = !panel.hidden;
@@ -1733,6 +1882,7 @@ onClick('menuLog', async () => {
     fetchChangelog(settings),
     (async () => { try { return await listSnapshots(settings); } catch (_) { return []; } })(),
   ]);
+  if (seq !== menuLogSeq || panel.hidden) return; // 加载期间已关/重开，旧结果丢弃
   // —— 变更记录区（结构映射，文本走 textContent 防 XSS）——
   let html = '';
   if (log === null) html += '<div class="log-empty">变更记录加载失败</div>';
@@ -1755,6 +1905,7 @@ onClick('menuLog', async () => {
       times[i].textContent = fmtTime(e.t);
     });
   }
+  if (seq !== menuLogSeq || panel.hidden) return;
   // —— 回退快照列表（含「回退」按钮，与设置页「数据回退」卡片同套逻辑）——
   await renderSnapList(settings, snapList);
 });
@@ -1796,11 +1947,15 @@ async function renderSnapList(s, list) {
         + '· 其他浏览器下次同步时会采用这个状态\n'
         + '· 回退后新建的笔记会被删除（以墓碑形式同步）');
       if (!ok) return;
-      btn.disabled = true;
+      if (rollbackBusy) return;
+      rollbackBusy = true;
+      // 禁用全部回退按钮，防两个回退并发交错执行
+      box.querySelectorAll('button').forEach((b) => { b.disabled = true; });
       try {
         // v0.7.5（走查第 10 条）：先把防抖中的未保存草稿落盘——否则安全网快照里没有它，
         // 回退替换本地 notes 时这段刚输入的内容会一起丢失
-        try { await persist(); } catch (_) { /* 草稿落盘失败不阻断回退 */ }
+        // 草稿落盘失败必须中止回退：否则安全网快照里没有草稿，回退替换后永久丢失
+        try { await persist(); } catch (e) { throw new Error('草稿保存失败，已中止回退：' + ((e && e.message) || e)); }
         const r = await rollbackTo(s, e.at);
         if (r.safety) await addPendingSnapshot(r.safety); // 安全网快照同样顶着延迟立即显示
         showLogTip(`已回退：恢复 ${r.restored} 条`
@@ -1822,7 +1977,9 @@ async function renderSnapList(s, list) {
       } catch (err) {
         showLogTip('回退失败：' + (err && err.message ? err.message : err), true);
       }
-      btn.disabled = false;
+      rollbackBusy = false;
+      // 列表刷新失败时旧按钮也不能一直禁用
+      box.querySelectorAll('button').forEach((b) => { b.disabled = false; });
       // 重新拉取快照列表，刷新面板（含刚建的安全网快照、pending 交棒）
       try {
         const newList = await listSnapshots(s);
@@ -1856,7 +2013,7 @@ onNotesChanged((newVal) => {
   if (cur?.deleted) {
     // 另一窗口删除当前笔记时，不能让旧编辑器继续向墓碑写入正文。
     const fallback = latestOrdinaryNote(notesCache);
-    const draft = persistTimer && !inboxOpen ? { title: $('title').value, content: editor.getContent() } : null;
+    const draft = persistTimer && !inboxOpen ? { title: $('title').value, content: editorContentForSave() } : null;
     clearTimeout(persistTimer);
     persistTimer = null;
     currentId = currentNote = null;
@@ -1865,10 +2022,24 @@ onNotesChanged((newVal) => {
       currentNote = { ...blankNote(Date.now()), ...draft };
       currentId = currentNote.id;
       notesCache[currentId] = currentNote;
-      schedulePersist();
+      setEmptyState(false);
+      // 草稿新笔记必须直接落盘：走 schedulePersist 会被 persist 脏检查判定
+      // 「DOM 与新笔记内容相同=无改动」挡掉，关窗即丢
+      const draftId = currentId;
+      writeNotesMerged(notesCache)
+        .then((merged) => {
+          notesCache = merged;
+          if (currentId === draftId && merged[draftId]) currentNote = merged[draftId];
+          if (settings && settings.ak) scheduleSync(draftId, settings, setStatus);
+          renderList($('search').value);
+        })
+        .catch((e) => setStatus('error', '草稿保存失败：' + (e.message || e)));
+    } else if (fallback) {
+      selectNote(fallback.id)
+        .catch((e) => setStatus('error', '删除后切换失败：' + (e.message || e)));
     } else {
-      const switchNote = fallback ? selectNote(fallback.id) : newNote();
-      switchNote.catch((e) => setStatus('error', '删除后切换失败：' + (e.message || e)));
+      // 普通笔记已被删光：进入空状态，不自动新建空白笔记反复累积
+      setEmptyState(true);
     }
   } else if (cur && !cur.deleted) {
     currentNote = cur;
@@ -1897,37 +2068,28 @@ onNotesChanged((newVal) => {
 // settings，之后每次自动保存都会按旧目标推送。目标变更时 saveSettings 已清掉
 // lastPullAt，新配置的首次推送仍要先成功拉取新空间才会被 ensurePulled 放行。
 if (chrome.storage && chrome.storage.onChanged) {
+  // 防抖合并连续保存（设置页多字段/多区块先后落盘），只更新内存配置+状态提示，
+  // 不自动拉取、不打断正在进行的编辑；下次同步/拉消息自然用新配置
+  let settingsReloadTimer = null;
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !changes.settings) return;
-    loadSettings()
-      .then(async () => {
-        if (currentId && currentNote) {
-          setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
-        }
-      })
-      .catch(() => { /* 设置重载失败不打断当前编辑 */ });
+    if (area !== 'local' || (!changes.settings && !changes.githubMessages)) return;
+    const msgChanged = !!changes.githubMessages;
+    clearTimeout(settingsReloadTimer);
+    settingsReloadTimer = setTimeout(() => {
+      loadSettings()
+        .then(async () => {
+          if (msgChanged) {
+            setStatus('消息仓库配置已更新，下次拉取消息时生效');
+          } else if (currentId && currentNote) {
+            setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
+          }
+        })
+        .catch(() => { /* 设置重载失败不打断当前编辑 */ });
+    }, 500);
   });
 }
 
 (async () => {
-  // 一次性彻底清空（v0.3.0 重置）：本地 + 云端全部数据，每个版本只执行一次。
-  // 必须放在最前面——在任何同步/备份之前，防止旧数据被重新推上云。
-  // 执行权在 SW：页面只发消息、不再本地直跑 oneTimeWipe——
-  // 页面与 SW 各持一个 sync.js 模块实例，两边同时跑会并发双清空、
-  // 交叉 remove(['notes']) 把刚写入的笔记删掉（2026-10-17 修启动竞态）。
-  // P1 修复（2026-10-18）：该消息已改为【只等待、不触发】——清空执行权收敛到
-  // onInstalled(update)/onStartup，页面加载不再触发清空（旧语义是漏戳误清的
-  // 放大面，QA 实证 1/5）；若在途清空刚好在进行，消息会等待其完成再返回
-  // （wipedNow 据此置位）；过期戳数据将存活到下次浏览器启动才清——宁可晚清，
-  // 不可误清。本页逻辑无需配合改动：wipedNow 与下方 resetStampAt<10min 的
-  // postWipe 判断在新语义下仍正确（等待中的清空完成会回 wiped:true；
-  // 更早完成的由 resetStampAt 兜底）。
-  // 云端清理失败 / SW 无响应：整体跳过（本地不动），onStartup / 下次打开自动重试
-  let wipedNow = false;
-  try {
-    const res = await chrome.runtime.sendMessage({ type: 'one-time-wipe' });
-    wipedNow = !!(res && res.wiped);
-  } catch (_) { /* 断网等情况：保持原样，下次重试 */ }
   // 自动快照定时器自愈（v0.5.22）：扩展更新/SW 冷启动偶发导致 alarm 丢失，
   // 页面启动是最可靠的"用户回来了"信号，请 SW 重建定时器并按需补跑快照。
   // 这里不发任何云端请求、不直接写云——闸门与留痕全在 SW（见 background.js）
@@ -1951,27 +2113,13 @@ if (chrome.storage && chrome.storage.onChanged) {
     const raw = n.content || '';
     const clean = sanitizeContent(raw, { thumbImg: true });
     if (clean !== raw) {
-      n.content = clean;
-      n.updatedAt = Date.now();
+      n.content = clean; // 清洗不刷 updatedAt：否则 LWW 压过其他设备刚编辑的新版
       dirty = true;
     }
   }
   // 合并写入（v0.7.5，走查第 2 条）：启动清洗只应更新被清洗的条目，不能用启动时读到的
   // 旧快照把这段时间其他窗口刚写入的条目抹掉
   if (dirty) notesCache = await writeNotesMerged(notesCache);
-  // 图片原图 GC：回收已删除/已替换笔记中不再被引用的 img:<id> 存储键，避免无限膨胀
-  try {
-    const referenced = new Set();
-    for (const n of Object.values(notesCache)) {
-      const html = n.content || '';
-      const re = /data-orig-id="([^"]+)"/g;
-      let m;
-      while ((m = re.exec(html)) !== null) referenced.add(m[1]);
-    }
-    const all = await chrome.storage.local.get(null);
-    const stale = Object.keys(all).filter((k) => k.startsWith('img:') && !referenced.has(k.slice(4)));
-    if (stale.length) await chrome.storage.local.remove(stale);
-  } catch (_) { /* GC 失败不阻塞启动 */ }
   // 先尝试从七牛恢复（即使本地被清空也能拉回），再决定是否新建空白笔记。
   // 网络类操作全部容错：同步/备份失败绝不能阻断 UI 初始化（本地优先）
   if (settings && settings.ak) {
@@ -1979,20 +2127,13 @@ if (chrome.storage && chrome.storage.onChanged) {
     // 索引覆写成本地子集。启动时先拉取并落 lastPullAt，后续推送才放行
     // （sync.js 的 ensurePulled 同款闸门把关 pushAll/scheduleSync）。
     // 拉取可达（含云端无索引的 404）才落戳；网络失败不落，下次启动重试
-    // 刚清空过的首次打开（本次刚清 / 10 分钟内被 SW 或另一入口清过）仍跳过拉取：
-    // 源头索引此时已为空，但七牛 CDN 边缘仍可能 Serve 陈旧副本——实测覆写后仍能
-    // 把已打成墓碑的笔记按旧内容拉回，导致"清了还有"。但【从未拉取过】的浏览器
-    // （新装/换机）不在此列——它本地是空的，拉取只会带入数据、不可能复活旧数据，
-    // 这正是"换个浏览器数据拉不到"的修复点
     let pulledOk = false; // 本浏览器是否已确认拉取过（决定能否写云端：备份等）
     try {
       const pulled = await chrome.storage.local.get('lastPullAt');
-      const stampAt = (await chrome.storage.local.get('resetStampAt')).resetStampAt || 0;
-      const postWipe = wipedNow || Date.now() - stampAt < 10 * 60 * 1000;
-      pulledOk = !pulled.lastPullAt || !postWipe ? false : true;
-      if (!pulled.lastPullAt || !postWipe) {
+      pulledOk = !!pulled.lastPullAt;
+      if (!pulled.lastPullAt) {
         const st = await pullSync(settings, () => renderList($('search').value));
-        if (st !== 'error') { await chrome.storage.local.set({ lastPullAt: Date.now() }); pulledOk = true; }
+        if (st !== 'error') { await markLastPull(settings); pulledOk = true; }
         notesCache = await getNotes();
       }
     } catch (_) { /* 忽略：拉取失败不阻塞启动 */ }
@@ -2013,6 +2154,21 @@ if (chrome.storage && chrome.storage.onChanged) {
       try { void requestFullBackup('daily'); } catch (_) { /* 同上：不阻塞启动 */ }
     }
   }
+  // 图片原图 GC：回收已删除/已替换笔记中不再被引用的 img:<id> 存储键，避免无限膨胀
+  // 图片原图 GC 移到拉取之后：拉取前本地可能为空/不全，会把云端笔记的原图当孤儿删掉；本地完全为空时跳过
+  try {
+    if (Object.keys(notesCache).length === 0) throw new Error('skip-gc-empty');
+    const referenced = new Set();
+    for (const n of Object.values(notesCache)) {
+      const html = n.content || '';
+      const re = /data-orig-id="([^"]+)"/g;
+      let m;
+      while ((m = re.exec(html)) !== null) referenced.add(m[1]);
+    }
+    const all = await chrome.storage.local.get(null);
+    const stale = Object.keys(all).filter((k) => k.startsWith('img:') && !referenced.has(k.slice(4)));
+    if (stale.length) await chrome.storage.local.remove(stale);
+  } catch (_) { /* GC 失败不阻塞启动 */ }
   // 保留删除标记及时间戳。重启时直接剔除会让旧快照在下次拉取时恢复已删笔记。
   // 启动默认视图：消息箱是独立视图，只从 #msgBtn 进入；即使上次关闭时停在消息箱，
   // 打开扩展也不得直接显示消息内容。优先选最近编辑的普通笔记；没有则新建空笔记。
@@ -2022,11 +2178,14 @@ if (chrome.storage && chrome.storage.onChanged) {
   const notes = Object.values(notesCache)
     .filter((n) => n && !n.deleted && !isInboxNote(n) && !isRegNote(n))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  if (notes.length === 0) await newNote();
-  else await selectNote(notes[0].id);
+  if (notes.length === 0) {
+    // 首次使用（本地完全无笔记）才自动建空白；已有墓碑/隐藏笔记说明用户删光了
+    // 普通笔记，进入空状态，不再每次启动新建一篇空白并同步累积
+    if (Object.keys(notesCache).length === 0) await newNote();
+    else setEmptyState(true);
+  } else await selectNote(notes[0].id);
   // 消息箱：清理旧消息面板遗留键并刷新按钮提示
   try {
-    await cleanupLegacyKeys();
     await refreshInboxButton();
   } catch (_) { /* 消息箱初始化失败不阻塞启动 */ }
 })();

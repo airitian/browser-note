@@ -2,14 +2,14 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.6.1">
+  <link rel="stylesheet" href="../styles/app.css?v=0.7.9">
 </head>
 <body class="settings-body">
   <div class="settings-card">
     <h2>七牛云同步设置</h2>
     <p class="hint">配置后内容会异步同步到七牛云对象存储；不配置则仅本地保存。</p>
-    <label>AccessKey (AK)<input id="ak" autocomplete="off"></label>
-    <label>SecretKey (SK)<input id="sk" type="password" autocomplete="off"></label>
+    <label>AccessKey (AK)<input id="ak" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="已配置则留空，不修改"></label>
+    <label>SecretKey (SK)<input id="sk" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="已配置则留空，不修改"></label>
     <label>存储空间名称 (Bucket)<input id="bucket" autocomplete="off"></label>
     <label>访问域名 (Domain)<input id="domain" placeholder="xxxx.clouddn.com" autocomplete="off"></label>
     <label>区域 (Region)
@@ -22,14 +22,15 @@
       </select>
     </label>
     <button id="saveSettings">保存</button>
+    <button id="clearQiniuKeys" type="button">清除密钥（停用同步）</button>
     <div id="saved" class="saved-tip" hidden>已保存</div>
     <p class="hint">打开方式：浏览器右上角扩展图标 → 右键 →「选项」。</p>
   </div>
   <div class="settings-card">
     <h2>GitHub 全量备份（第三副本）</h2>
-    <p class="hint">把笔记 Markdown（含元数据）+ 原图全量镜像到你的 GitHub <b>私有</b>仓库，历史靠 git 提交追溯。仅「立即全量备份」手动触发，以及每天首次打开笔记且七牛拉取成功后自动跑一次（内容无差异不产生提交）。只推不拉、明文存储，本期不提供导入工具。</p>
+    <p class="hint">把笔记 Markdown（含元数据）+ 原图全量镜像到你的 GitHub <b>私有</b>仓库，历史靠 git 提交追溯。仅「立即全量备份」手动触发，以及每天首次打开笔记且七牛拉取成功后自动跑一次（内容无差异不产生提交）。明文存储。下方「从备份导入恢复」可把仓库里的笔记合并回本地（只新增/更新较新篇目，导入前自动存安全快照）。</p>
     <label>Fine-grained PAT（只勾该仓库 Contents 读写）
-      <input id="ghToken" type="password" autocomplete="new-password" placeholder="已配置则留空，不修改">
+      <input id="ghToken" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="已配置则留空，不修改">
     </label>
     <label>仓库所有者 (Owner)<input id="ghOwner" autocomplete="off" placeholder="用户名或组织"></label>
     <label>私有仓库名 (Repo)<input id="ghRepo" autocomplete="off"></label>
@@ -40,7 +41,10 @@
     <div id="ghSavedTip" class="saved-tip" hidden></div>
     <div id="ghStatus" class="snap-status" hidden></div>
     <button id="ghBackupNow">立即全量备份</button>
+    <button id="ghImportNow" type="button">从备份导入恢复</button>
+    <button id="ghImportSafetyBtn" type="button">恢复导入前安全备份</button>
     <div id="ghBackupTip" class="saved-tip" hidden></div>
+    <div id="ghImportTip" class="saved-tip" hidden></div>
   </div>
   <div class="settings-card">
     <h2>GitHub 消息仓库（消息箱 · 只读）</h2>
@@ -64,7 +68,12 @@
     <button id="snapNow">立即创建快照</button>
     <div id="snapTip" class="saved-tip" hidden></div>
     <div id="snapList"></div>
+    <h3>每日备份恢复</h3>
+    <button id="dailyListBtn" type="button">列举每日备份</button>
+    <select id="dailySel"></select>
+    <button id="dailyRestoreBtn" type="button" disabled>恢复所选日期</button>
+    <div id="dailyTip" class="saved-tip" hidden></div>
   </div>
-  <script type="module" src="../pages/settings.js?v=0.6.1"></script>
+  <script type="module" src="../pages/settings.js?v=0.7.9"></script>
 </body>
 </html>
