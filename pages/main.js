@@ -13,7 +13,12 @@ import {
   parseInboxEntries, htmlToLines, renderInboxEntries, renderInboxChips, summarizeInbox,
   replaceMessageBlockContent, removeMessageBlock,
 } from '../lib/inbox-view.js';
-import { fetchVideoNoteList, loadVideoNoteTitles, fetchVideoNote, renderArticleContent } from '../lib/articles.js';
+import {
+  REG_NOTE_TITLE, readRegState, writeRegState, parseRegisterRecords,
+  upsertRegisterRecordBlock, removeRegisterRecordBlock, validateRegDraft,
+  defaultRegisterAddress, newRegisterRecordId, formatRegisterTime,
+} from '../lib/register-records.js';
+import { renderRecordsView } from '../lib/register-view.js';
 import { jsonBlockHtml, codeBlockHtml } from '../lib/codeblock.js';
 
 const $ = (id) => document.getElementById(id);
@@ -37,7 +42,8 @@ let currentId = null;
 let currentNote = null;   // 当前笔记的内存副本，避免保存前再发一次异步 get（减少关闭竞态）
 let settings = null;
 let notesCache = {};       // 全部笔记的内存副本，作为渲染与保存的权威来源
-let articlesOpen = false;  // 文章面板是否打开（Esc 返回链用）
+let recordsOpen = false;   // 注册记录面板是否打开（原文章面板位置）
+let regNoteId = '';        // 注册记录隐藏笔记 id 的内存镜像（registerRecords.noteId）
 let inboxNoteId = '';      // 消息箱笔记 id 的内存镜像（来自 messageInbox.noteId，让 renderList 保持同步）
 let inboxOpen = false;     // 是否处于消息折叠列表视图（#inboxPane 可见；#editor 与工具栏隐藏）
 const inboxExpanded = new Set(); // 折叠列表展开态按 msg id 记忆，拉取刷新后保留
@@ -45,6 +51,17 @@ let inboxEditingId = '';   // 就地编辑中的 msg id（空串表示无编辑�
 let inboxDraft = null;     // 编辑草稿 HTML（仅内存）：筛选/折叠把编辑行暂时隐藏也不丢输入
 let inboxDeleteConfirmId = ''; // 行内二次确认中的 msg id（空串表示无）
 let inboxDeleteTimer = 0;      // 确认态自动还原定时器（4 秒）
+// 消息详情内的登记表单状态（仅内存，不写进消息正文）
+let inboxRegFormId = '';
+let inboxRegDraft = { address: '', method: '' };
+let inboxRegError = '';
+// 注册记录面板状态（仅内存）
+let recordFilter = '全部';
+let recordEditingId = '';
+let recordEditDraft = null;
+let recordEditError = '';
+let recordDeleteConfirmId = '';
+let recordDeleteTimer = 0;
 // 分组筛选（仅内存）：分类只作筛选与徽标，不写进笔记，也不改编辑/删除定位
 let inboxGroupFilter = '全部';
 let inboxSubFilter = '全部';
@@ -66,6 +83,7 @@ function setInboxView(open) {
   } else {
     inboxEditingId = '';
     inboxDraft = null;
+    resetInboxRegForm();
   }
   // 离开消息视图时一并清掉删除确认态
   clearTimeout(inboxDeleteTimer);
@@ -83,6 +101,57 @@ function isInboxNote(n) {
 
 function syncInboxNoteId(state) {
   inboxNoteId = (state && typeof state.noteId === 'string') ? state.noteId : '';
+}
+
+// 注册记录隐藏笔记判定：以状态里的 noteId 为权威；状态缺失/失效时按「专用标题 + 注册标记」
+// 兜底（同步/备份把笔记拉到新浏览器时，registerRecords 状态键不在 notes 里）。
+function isRegNote(n) {
+  if (!n || n.deleted) return false;
+  if (regNoteId && notesCache[regNoteId]) return n.id === regNoteId;
+  return (n.title || '') === REG_NOTE_TITLE && /<!--\s*reg:/.test(n.content || '');
+}
+
+function syncRegNoteId(state) {
+  regNoteId = (state && typeof state.noteId === 'string') ? state.noteId : '';
+}
+
+function findRegNote() {
+  if (regNoteId && notesCache[regNoteId] && !notesCache[regNoteId].deleted) return notesCache[regNoteId];
+  for (const n of Object.values(notesCache)) {
+    if (n && !n.deleted && (n.title || '') === REG_NOTE_TITLE && /<!--\s*reg:/.test(n.content || '')) {
+      regNoteId = n.id;
+      return n;
+    }
+  }
+  return null;
+}
+
+function findInboxNote() {
+  if (inboxNoteId && notesCache[inboxNoteId] && !notesCache[inboxNoteId].deleted) return notesCache[inboxNoteId];
+  for (const n of Object.values(notesCache)) {
+    if (n && !n.deleted && (n.title || '') === INBOX_NOTE_TITLE && /<!--\s*msg:/.test(n.content || '')) {
+      inboxNoteId = n.id;
+      return n;
+    }
+  }
+  return null;
+}
+
+function currentRegisterRecords() {
+  const note = findRegNote();
+  return note ? parseRegisterRecords(note.content || '') : [];
+}
+
+function updateRegBadge() {
+  const btn = $('regBtn');
+  if (!btn) return;
+  const n = currentRegisterRecords().length;
+  const badge = $('regCount');
+  if (badge) {
+    badge.hidden = n === 0;
+    badge.textContent = n > 99 ? '99+' : String(n);
+  }
+  btn.title = n > 0 ? '注册记录（' + n + ' 条）' : '注册记录';
 }
 
 function uid() {
@@ -150,7 +219,7 @@ function renderList(filter = '') {
   // 消息箱只从 #msgBtn 进入，既不出现在页签列表，也不出现在搜索结果里。
   const items = notes
     .map((n, i) => ({ n, index: i }))
-    .filter(({ n }) => !isInboxNote(n) && (!f || (n.title || '').toLowerCase().includes(f)));
+    .filter(({ n }) => !isInboxNote(n) && !isRegNote(n) && (!f || (n.title || '').toLowerCase().includes(f)));
   const list = $('noteList');
   list.innerHTML = '';
   items.forEach(({ n, index }) => {
@@ -163,6 +232,7 @@ function renderList(filter = '') {
     div.onclick = () => selectNote(n.id);
     list.appendChild(div);
   });
+  updateRegBadge();
 }
 
 async function selectNote(id) {
@@ -171,6 +241,7 @@ async function selectNote(id) {
   if (currentId && currentNote && currentId !== id) await persist();
   // 点左侧页签离开消息视图 → 恢复编辑区显示；消息视图本身由下方 setInboxView(true) 接管
   if (inboxOpen && id !== inboxNoteId) setInboxView(false);
+  if (recordsOpen) closeRecords();
   currentId = id;
   currentNote = notesCache[id] || (await getNote(id));
   if (currentNote) {
@@ -198,6 +269,7 @@ async function selectNote(id) {
 async function newNote() {
   // 同上：新建前先保存旧笔记，防止防抖窗口内的输入丢失
   if (currentId && currentNote) await persist();
+  if (recordsOpen) closeRecords();
   setInboxView(false);
   const id = uid();
   const now = Date.now();
@@ -515,7 +587,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.6.12';
+document.title = '浏览器笔记 v0.7.0';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -558,16 +630,14 @@ window.addEventListener('resize', () => {
   const img = lightbox.querySelector('img');
   if (img) fitIntoView(img);
 });
-// Esc 返回链：阅读中 → 文章列表 → 关闭文章面板 → 关灯箱
+// Esc 返回链：关闭注册记录面板 → 关灯箱
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  const reader = $('articleReader');
-  if (reader && !reader.hidden) { reader.hidden = true; return; }
-  if (articlesOpen) { closeArticles(); return; }
+  if (recordsOpen) { closeRecords(); return; }
   closeLightbox();
 });
 
-// 图片查看 + 破图友好占位：笔记编辑区与文章阅读区共用（事件委托，innerHTML 替换不影响）
+// 图片查看 + 破图友好占位：笔记编辑区共用（事件委托，innerHTML 替换不影响）
 function bindImageLightbox(container, onFallbackRemove) {
   if (!container) { console.warn('[browser-note] 图片灯箱绑定失败：容器不存在'); return; }
   container.addEventListener('click', (e) => {
@@ -608,7 +678,6 @@ function bindImageLightbox(container, onFallbackRemove) {
   }, true);
 }
 bindImageLightbox($('editor'), () => persist());
-bindImageLightbox($('articleContent'));
 
 // 链接点击 → 在浏览器新标签页打开（扩展弹窗/独立窗自身不会导航，必须显式走 chrome.tabs.create）
 // 与图片灯箱共用事件委托：图片由灯箱接管（本分支对 IMG target 直接跳过），链接由本分支打开。
@@ -633,8 +702,8 @@ function bindLinkOpen(container) {
   });
 }
 bindLinkOpen($('editor'));
-bindLinkOpen($('articleContent'));
 bindLinkOpen($('inboxList'));
+bindLinkOpen($('recordList'));
 
 // 实时守护：每 1s 清掉任何混进文档的危险元素（外来 style/script/fixed 浮层）。
 // 即使异常内容绕过清洗，也能在 1 秒内自愈，保证窗口始终可操作
@@ -707,83 +776,346 @@ onClick('menuRefresh', async () => {
   $('menu').hidden = true;
 });
 
-// ===== 文章阅读（文章来源：七牛 video2note 空间的视频笔记 Markdown）=====
+// ===== 注册记录（原「文章」面板位置）=====
 function escapeText(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
   ));
 }
 
-onClick('articleBtn', () => openArticles());
-onClick('articlesBack', () => closeArticles());
-onClick('articlesRefresh', () => loadArticleList());
-onClick('readerBack', () => { $('articleReader').hidden = true; });
+onClick('regBtn', () => openRecords());
+onClick('recordsBack', () => closeRecords());
 
-async function openArticles() {
-  articlesOpen = true;
+function openRecords() {
+  if (inboxOpen) return; // 消息视图工具栏隐藏；记录从普通笔记工具栏进入
+  recordsOpen = true;
   $('menu').hidden = true;
-  $('articlesPane').hidden = false;
-  await loadArticleList();
+  $('menuLogPanel').hidden = true;
+  recordEditingId = '';
+  recordEditDraft = null;
+  recordEditError = '';
+  clearRecordDeleteConfirm(false);
+  const pane = $('recordsPane');
+  if (pane) pane.hidden = false;
+  renderRecords();
 }
 
-function closeArticles() {
-  articlesOpen = false;
-  $('articlesPane').hidden = true;
-  $('articleReader').hidden = true;
+function closeRecords() {
+  recordsOpen = false;
+  const pane = $('recordsPane');
+  if (pane) pane.hidden = true;
+  recordEditingId = '';
+  recordEditDraft = null;
+  recordEditError = '';
+  clearRecordDeleteConfirm(false);
 }
 
-async function loadArticleList() {
-  $('articleReader').hidden = true;
-  const list = $('articleList');
-  list.innerHTML = '<div class="article-empty">加载中…</div>';
-  const r = await fetchVideoNoteList(settings);
-  if (!articlesOpen) return; // 加载期间已返回笔记
-  if (!r.ok) {
-    list.innerHTML = '<div class="article-empty">加载失败：' + escapeText(r.error)
-      + '<br><span class="article-tip">检查网络后点右上角「⟳ 刷新」重试</span></div>';
-    return;
+function clearRecordDeleteConfirm(withRender) {
+  clearTimeout(recordDeleteTimer);
+  recordDeleteTimer = 0;
+  recordDeleteConfirmId = '';
+  if (withRender) renderRecords();
+}
+
+function renderRecords() {
+  if (!recordsOpen) return;
+  const listEl = $('recordList');
+  const chipsEl = $('recordChips');
+  const countEl = $('recordsCount');
+  if (!listEl || !chipsEl || !countEl) return;
+  const records = currentRegisterRecords();
+  // 筛选/编辑/确认态失效兜底，避免删完最后一条后卡在空列表或残留编辑行
+  if (recordFilter !== '全部' && !records.some((r) => r.method === recordFilter)) recordFilter = '全部';
+  if (recordEditingId && !records.some((r) => r.id === recordEditingId)) {
+    recordEditingId = '';
+    recordEditDraft = null;
+    recordEditError = '';
   }
-  if (!r.items.length) {
-    list.innerHTML = '<div class="article-empty">暂无文章<br><span class="article-tip">'
-      + '文章来源为七牛 video2note 空间的视频笔记，生成后即可在这里阅读</span></div>';
-    return;
+  if (recordDeleteConfirmId && !records.some((r) => r.id === recordDeleteConfirmId)) {
+    clearTimeout(recordDeleteTimer);
+    recordDeleteTimer = 0;
+    recordDeleteConfirmId = '';
   }
-  const titles = await loadVideoNoteTitles(settings, r.items);
-  if (!articlesOpen) return; // 标题加载期间已返回笔记
-  list.innerHTML = '';
-  r.items.forEach((a) => {
-    const title = titles.get(a.key) || a.filename;
-    const item = document.createElement('div');
-    item.className = 'article-item';
-    const t = document.createElement('div');
-    t.className = 'article-item-title';
-    t.textContent = title;
-    const d = document.createElement('div');
-    d.className = 'article-item-time';
-    d.textContent = a.updatedAt ? fmtTime(a.updatedAt) : '';
-    item.appendChild(t);
-    item.appendChild(d);
-    item.onclick = () => openArticle(a.key, title);
-    list.appendChild(item);
+  const msgTitles = new Map();
+  const inboxNote = findInboxNote();
+  if (inboxNote) {
+    for (const e of parseInboxEntries(inboxNote.content || '')) {
+      if (e.kind === 'message' && !msgTitles.has(e.id)) msgTitles.set(e.id, e.title);
+    }
+  }
+  renderRecordsView({ countEl, chipsEl, listEl }, records, {
+    filter: recordFilter,
+    editingId: recordEditingId,
+    editDraft: recordEditDraft || { address: '', method: '' },
+    error: recordEditError,
+    confirmId: recordDeleteConfirmId,
+    msgTitles,
+  }, {
+    onFilter: (m) => {
+      recordFilter = m;
+      recordEditingId = '';
+      recordEditDraft = null;
+      recordEditError = '';
+      clearRecordDeleteConfirm(false);
+      renderRecords();
+    },
+    onEdit: (id) => {
+      const rec = records.find((r) => r.id === id);
+      if (!rec) return;
+      clearRecordDeleteConfirm(false);
+      recordEditingId = id;
+      recordEditDraft = { address: rec.address, method: rec.method };
+      recordEditError = '';
+      renderRecords();
+    },
+    onEditAddress: (value) => {
+      if (recordEditingId && recordEditDraft) recordEditDraft.address = value;
+    },
+    onEditPickMethod: (m) => {
+      if (recordEditingId && recordEditDraft) {
+        recordEditDraft.method = m;
+        recordEditError = '';
+        renderRecords();
+      }
+    },
+    onCancelEdit: () => {
+      recordEditingId = '';
+      recordEditDraft = null;
+      recordEditError = '';
+      renderRecords();
+    },
+    onSaveEdit: (id) => void saveRecordEdit(id),
+    onDeleteStart: (id) => {
+      recordEditingId = '';
+      recordEditDraft = null;
+      recordEditError = '';
+      recordDeleteConfirmId = id;
+      clearTimeout(recordDeleteTimer);
+      recordDeleteTimer = setTimeout(() => {
+        recordDeleteTimer = 0;
+        recordDeleteConfirmId = '';
+        renderRecords();
+      }, 4000);
+      renderRecords();
+    },
+    onCancelDelete: () => clearRecordDeleteConfirm(true),
+    onDeleteConfirm: (id) => {
+      clearRecordDeleteConfirm(false);
+      void deleteRecord(id);
+    },
+    onCopy: (rec) => copyRegisterAddress(rec.address),
+    onJump: (msgId) => void jumpToInboxMessage(msgId),
   });
 }
 
-async function openArticle(key, fallbackTitle) {
-  const content = $('articleContent');
-  $('articleTitle').textContent = fallbackTitle || '加载中…';
-  $('articleMeta').textContent = '';
-  content.innerHTML = '<div class="article-empty">加载中…</div>';
-  $('articleReader').hidden = false;
-  try {
-    const text = await fetchVideoNote(settings, key);
-    if (!articlesOpen) return; // 加载期间已返回笔记
-    $('articleTitle').textContent = fallbackTitle || '(无标题)';
-    content.innerHTML = renderArticleContent(text || '');
-  } catch (e) {
-    if (!articlesOpen) return;
-    $('articleTitle').textContent = fallbackTitle || '文章';
-    content.innerHTML = '<div class="article-empty">打开失败：' + escapeText(e.message || '未知错误') + '</div>';
+// 注册记录写入隐藏笔记「📝 注册记录」：首次自动建笔记并落状态，失败整表回滚。
+async function persistRegNoteNext(buildNext) {
+  let note = findRegNote();
+  if (!note) {
+    const next = buildNext('');
+    if (!next) return { ok: true, changed: false };
+    const now = Date.now();
+    note = { id: uid(), title: REG_NOTE_TITLE, content: next, createdAt: now, updatedAt: now, deleted: false };
+    notesCache[note.id] = note;
+    try {
+      await chrome.storage.local.set({ notes: { ...notesCache } });
+    } catch (e) {
+      delete notesCache[note.id];
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+    regNoteId = note.id;
+    try { await writeRegState({ noteId: note.id }); } catch (_) { /* 状态写失败可用标题+标记兜底找回 */ }
+    if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
+    updateRegBadge();
+    return { ok: true, changed: true, note };
   }
+  const prevContent = note.content || '';
+  const prevUpdatedAt = note.updatedAt;
+  const next = buildNext(prevContent);
+  if (next === prevContent) return { ok: true, changed: false, note };
+  note.content = next;
+  note.updatedAt = Date.now();
+  notesCache[note.id] = note;
+  try {
+    await chrome.storage.local.set({ notes: { ...notesCache } });
+  } catch (e) {
+    note.content = prevContent;
+    note.updatedAt = prevUpdatedAt;
+    notesCache[note.id] = note;
+    return { ok: false, error: (e && e.message) || String(e) };
+  }
+  if (regNoteId !== note.id) {
+    regNoteId = note.id;
+    try { await writeRegState({ noteId: note.id }); } catch (_) { /* 同上 */ }
+  }
+  if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
+  updateRegBadge();
+  return { ok: true, changed: true, note };
+}
+
+// ===== 消息详情里的登记表单 =====
+function resetInboxRegForm() {
+  inboxRegFormId = '';
+  inboxRegDraft = { address: '', method: '' };
+  inboxRegError = '';
+}
+
+function openInboxRegForm(msgId) {
+  const note = currentId && notesCache[currentId];
+  const html = (note && note.content) || '';
+  const entry = parseInboxEntries(html).find((e) => e.kind === 'message' && e.id === msgId);
+  if (!entry) return;
+  const record = currentRegisterRecords().find((r) => r.msgId === msgId);
+  inboxRegFormId = msgId;
+  inboxRegDraft = record
+    ? { address: record.address, method: record.method }
+    : { address: defaultRegisterAddress(entry), method: '' };
+  inboxRegError = '';
+  renderInboxView();
+  try {
+    const input = $('inboxList')
+      && $('inboxList').querySelector('.inbox-item[data-msg-id="' + msgId + '"] .reg-input');
+    if (input) {
+      input.focus();
+      if (typeof input.select === 'function') input.select();
+    }
+  } catch (_) { /* 聚焦失败不影响登记 */ }
+}
+
+async function saveInboxReg(msgId) {
+  const err = validateRegDraft(inboxRegDraft);
+  if (err) {
+    inboxRegError = err;
+    renderInboxView();
+    return;
+  }
+  const existing = currentRegisterRecords().find((r) => r.msgId === msgId) || null;
+  const rec = existing
+    ? { ...existing, address: inboxRegDraft.address.trim(), method: inboxRegDraft.method }
+    : {
+      id: newRegisterRecordId(),
+      msgId,
+      address: inboxRegDraft.address.trim(),
+      method: inboxRegDraft.method,
+      at: formatRegisterTime(),
+    };
+  const r = await persistRegNoteNext((prev) => upsertRegisterRecordBlock(prev, rec));
+  if (!r.ok) {
+    inboxRegError = '保存失败：' + r.error;
+    renderInboxView();
+    showMsgTip('保存失败：' + r.error, true);
+    return;
+  }
+  resetInboxRegForm();
+  renderInboxView();
+  showMsgTip(existing ? '已保存修改' : '已记录到「注册记录」', false, 1800);
+}
+
+async function unregisterByMsgId(msgId) {
+  const rec = currentRegisterRecords().find((r) => r.msgId === msgId);
+  if (!rec) return;
+  const r = await persistRegNoteNext((prev) => removeRegisterRecordBlock(prev, rec.id));
+  if (!r.ok) {
+    showMsgTip('取消登记失败：' + r.error, true);
+    return;
+  }
+  renderInboxView();
+  showMsgTip('已取消登记', false, 1800);
+}
+
+async function saveRecordEdit(id) {
+  const draft = recordEditDraft || { address: '', method: '' };
+  const err = validateRegDraft(draft);
+  if (err) {
+    recordEditError = err;
+    renderRecords();
+    return;
+  }
+  const rec = currentRegisterRecords().find((r) => r.id === id);
+  if (!rec) {
+    recordEditingId = '';
+    recordEditDraft = null;
+    recordEditError = '';
+    renderRecords();
+    return;
+  }
+  const next = { ...rec, address: draft.address.trim(), method: draft.method };
+  const r = await persistRegNoteNext((prev) => upsertRegisterRecordBlock(prev, next));
+  if (!r.ok) {
+    recordEditError = '保存失败：' + r.error;
+    renderRecords();
+    showMsgTip('保存失败：' + r.error, true);
+    return;
+  }
+  // 筛选中改了方式：改完的记录不再命中当前筛选时回到「全部」，避免看起来像被删了
+  if (recordFilter !== '全部' && next.method !== recordFilter) recordFilter = '全部';
+  recordEditingId = '';
+  recordEditDraft = null;
+  recordEditError = '';
+  renderRecords();
+  showMsgTip('已保存修改', false, 1800);
+}
+
+async function deleteRecord(id) {
+  const rec = currentRegisterRecords().find((r) => r.id === id);
+  if (!rec) {
+    renderRecords();
+    return;
+  }
+  const r = await persistRegNoteNext((prev) => removeRegisterRecordBlock(prev, rec.id));
+  if (!r.ok) {
+    showMsgTip('删除失败：' + r.error, true);
+    renderRecords();
+    return;
+  }
+  if (recordFilter !== '全部' && !currentRegisterRecords().some((x) => x.method === recordFilter)) {
+    recordFilter = '全部';
+  }
+  renderRecords();
+  showMsgTip('已删除登记记录', false, 1800);
+}
+
+function copyRegisterAddress(text) {
+  const done = (ok) => showMsgTip(ok ? '已复制注册地址' : '复制失败，请手动复制', !ok, 1800);
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      document.body.removeChild(ta);
+      done(!!ok);
+    } catch (_) {
+      done(false);
+    }
+  };
+  if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => done(true), fallback);
+  } else {
+    fallback();
+  }
+}
+
+// 从注册记录点来源标题：切回消息箱视图、清掉筛选、展开并定位该条消息
+async function jumpToInboxMessage(msgId) {
+  const inboxNote = findInboxNote();
+  if (!inboxNote) {
+    showMsgTip('消息箱笔记已不存在，无法跳回来源消息', true);
+    return;
+  }
+  closeRecords();
+  inboxGroupFilter = '全部';
+  inboxSubFilter = '全部';
+  inboxExpanded.add(msgId);
+  await selectNote(inboxNote.id);
+  try {
+    const el = $('inboxList')
+      && $('inboxList').querySelector('.inbox-item[data-msg-id="' + msgId + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+  } catch (_) { /* 定位失败不影响展开 */ }
 }
 
 // ===== 消息箱（核心闭环）=====
@@ -833,6 +1165,7 @@ function renderInboxView() {
   if (inboxDeleteConfirmId && !liveIds.has(inboxDeleteConfirmId)) {
     clearTimeout(inboxDeleteTimer); inboxDeleteTimer = 0; inboxDeleteConfirmId = '';
   }
+  if (inboxRegFormId && !liveIds.has(inboxRegFormId)) resetInboxRegForm();
   renderInboxChips($('inboxChips'), $('inboxSubChips'), entries, {
     groupFilter: inboxGroupFilter,
     subFilter: inboxSubFilter,
@@ -854,6 +1187,10 @@ function renderInboxView() {
     editingId: inboxEditingId,
     groupFilter: inboxGroupFilter,
     subFilter: inboxSubFilter,
+    regRecords: currentRegisterRecords(),
+    regFormId: inboxRegFormId,
+    regDraft: inboxRegDraft,
+    regError: inboxRegError,
     onToggle: toggleInboxEntry,
     onEdit: (id) => { inboxEditingId = id; inboxDraft = null; renderInboxView(); },
     onCancelEdit: () => { inboxEditingId = ''; inboxDraft = null; renderInboxView(); },
@@ -861,6 +1198,13 @@ function renderInboxView() {
     onDelete: (id) => void handleInboxDeleteClick(id),
     onCancelDelete: () => { clearTimeout(inboxDeleteTimer); inboxDeleteTimer = 0; inboxDeleteConfirmId = ''; renderInboxView(); },
     confirmDeleteId: inboxDeleteConfirmId,
+    onOpenReg: (id) => openInboxRegForm(id),
+    onEditReg: (id) => openInboxRegForm(id),
+    onUnreg: (id) => void unregisterByMsgId(id),
+    onSaveReg: (id) => void saveInboxReg(id),
+    onCancelReg: () => { resetInboxRegForm(); renderInboxView(); },
+    onPickRegMethod: (m) => { inboxRegDraft.method = m; inboxRegError = ''; renderInboxView(); },
+    onRegAddressInput: (v) => { inboxRegDraft.address = v; },
   });
   // 编辑行被筛选/折叠暂时隐藏时保留草稿，重新可见后回填
   if (inboxEditingId && inboxDraft !== null) {
@@ -876,6 +1220,8 @@ function toggleInboxEntry(id) {
   } else {
     inboxExpanded.add(id);
   }
+  // 登记表单同时只允许开在一条消息上：收起该条或展开/收起别的消息都关闭表单
+  if (inboxRegFormId && (inboxRegFormId !== id || !inboxExpanded.has(id))) resetInboxRegForm();
   renderInboxView();
 }
 
@@ -940,6 +1286,7 @@ async function deleteInboxEntry(id) {
   inboxExpanded.delete(id);
   inboxEditingId = '';
   inboxDraft = null;
+  if (inboxRegFormId === id) resetInboxRegForm();
   try {
     await chrome.storage.local.set({ notes: { ...notesCache } });
   } catch (e) {
@@ -1205,14 +1552,15 @@ async function renderSnapList(s, list) {
         // 回退已替换本地 notes：刷新内存缓存与列表，让编辑区立即反映新状态
         notesCache = await getNotes();
         try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
+        try { syncRegNoteId(await readRegState()); } catch (_) { /* 忽略 */ }
         renderList($('search').value);
-        // 回退后同样不得展示消息内容：当前停在消息箱时改选最近编辑的普通笔记，没有则新建空笔记
+        // 回退后同样不得展示消息内容：当前停在消息箱/注册记录隐藏笔记时改选最近编辑的普通笔记，没有则新建空笔记
         const cur = currentId && notesCache[currentId];
-        if (cur && !isInboxNote(cur)) {
+        if (cur && !isInboxNote(cur) && !isRegNote(cur)) {
           await selectNote(cur.id);
         } else {
           const notes = Object.values(notesCache)
-            .filter((n) => n && !n.deleted && !isInboxNote(n))
+            .filter((n) => n && !n.deleted && !isInboxNote(n) && !isRegNote(n))
             .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
           if (notes.length) await selectNote(notes[0].id);
           else await newNote();
@@ -1264,6 +1612,7 @@ onNotesChanged((newVal) => {
       }
     }
   }
+  if (recordsOpen) renderRecords();
   renderList($('search').value);
 });
 
@@ -1295,8 +1644,9 @@ onNotesChanged((newVal) => {
   } catch (_) { /* 同上 */ }
   await loadSettings();
   notesCache = await getNotes();
-  // 尽早同步消息箱标识：启动阶段 pullSync 的回调可能先触发 renderList
+  // 尽早同步消息箱/注册记录标识：启动阶段 pullSync 的回调可能先触发 renderList
   try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略：按标题+标记兜底 */ }
+  try { syncRegNoteId(await readRegState()); } catch (_) { /* 忽略：按标题+标记兜底 */ }
   // 启动时清洗全部笔记内容（历史脏内容/外来浮层自动修复），有改动则落盘
   let dirty = false;
   for (const n of Object.values(notesCache)) {
@@ -1373,8 +1723,9 @@ onNotesChanged((newVal) => {
   // 打开扩展也不得直接显示消息内容。优先选最近编辑的普通笔记；没有则新建空笔记。
   // 这里不额外写盘/推送，沿用 selectNote 的既有语义。
   try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
+  try { syncRegNoteId(await readRegState()); } catch (_) { /* 忽略 */ }
   const notes = Object.values(notesCache)
-    .filter((n) => n && !n.deleted && !isInboxNote(n))
+    .filter((n) => n && !n.deleted && !isInboxNote(n) && !isRegNote(n))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   if (notes.length === 0) await newNote();
   else await selectNote(notes[0].id);

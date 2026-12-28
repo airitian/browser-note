@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.6.12">
+  <link rel="stylesheet" href="../styles/app.css?v=0.7.0">
 </head>
 <body class="app-body">
   <div class="app">
@@ -15,13 +15,13 @@
         <input id="title" class="title-input" placeholder="无标题">
         <input id="search" class="search-input" type="text" placeholder="搜索">
         <span class="status" id="status">本地</span>
-        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.6.12</span>
+        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.7.0</span>
         <button class="tool-btn code-btn" id="codeBtn" title="插入代码/JSON 块：选中文字则转为代码块；直接粘贴 JSON 会自动美化+高亮">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </button>
-        <button class="tool-btn article-btn" id="articleBtn" title="阅读文章（文章来源：七牛云）">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          文章
+        <button class="tool-btn reg-btn" id="regBtn" title="注册记录">
+          <span>注册记录</span>
+          <span class="reg-badge" id="regCount" hidden>0</span>
         </button>
         <!-- 消息箱入口：纯图标（600px 小窗工具栏已无余量，加文字会挤爆）。
              点击 = 只读拉取 GitHub 私有仓库消息并累加进「📥 消息箱」笔记，同时切换到消息视图；
@@ -61,27 +61,18 @@
       </div>
       <!-- 消息箱提示条：拉取结果 / 报错（自动隐藏，不挡编辑） -->
       <div class="msg-tip" id="msgTip" hidden></div>
-      <!-- 文章阅读面板：列表（七牛 video2note 空间动态列举 .md）→ 阅读（Markdown 笔记） -->
-      <div class="articles-pane" id="articlesPane" hidden>
-        <div class="articles-head">
-          <button class="tool-btn" id="articlesBack" title="返回笔记">← 笔记</button>
-          <span class="articles-title">文章</span>
-          <button class="tool-btn" id="articlesRefresh" title="重新加载文章列表">⟳ 刷新</button>
+      <!-- 注册记录面板：覆盖在编辑区上（原「文章」面板位置，文章拉取已下线） -->
+      <div class="records-pane" id="recordsPane" hidden>
+        <div class="rec-head">
+          <button class="rec-back" id="recordsBack" title="返回笔记">← 笔记</button>
+          <span class="rec-title">注册记录</span>
+          <span class="rec-count" id="recordsCount">共 0 条</span>
         </div>
-        <div class="article-list" id="articleList"></div>
-        <div class="article-reader" id="articleReader" hidden>
-          <div class="article-reader-bar">
-            <button class="tool-btn" id="readerBack" title="返回文章列表">← 文章列表</button>
-          </div>
-          <div class="article-reader-body">
-            <h1 class="article-title" id="articleTitle"></h1>
-            <div class="article-meta" id="articleMeta"></div>
-            <div class="article-content" id="articleContent"></div>
-          </div>
-        </div>
+        <div class="chips-row rec-chips"><div class="chips" id="recordChips"></div></div>
+        <div class="rec-list" id="recordList"></div>
       </div>
     </main>
   </div>
-  <script type="module" src="../pages/main.js?v=0.6.12"></script>
+  <script type="module" src="../pages/main.js?v=0.7.0"></script>
 </body>
 </html>

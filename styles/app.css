@@ -157,7 +157,20 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   border-color: #185FA5;
 }
 .tool-btn:hover, .save-btn:hover, .menu-btn:hover { background: #F1EFE8; }
-.article-btn { display: inline-flex; align-items: center; gap: 5px; color: #185FA5; white-space: nowrap; }
+.reg-btn { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.reg-badge {
+  display: inline-block;
+  min-width: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #D85A30;
+  color: #fff;
+  font-size: 9.5px;
+  line-height: 14px;
+  font-weight: 600;
+  text-align: center;
+  vertical-align: 1px;
+}
 .code-btn { display: flex; align-items: center; justify-content: center; width: 30px; padding: 5px; color: #185FA5; border-color: #185FA5; }
 
 .menu {
@@ -237,7 +250,7 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 .editor img { cursor: zoom-in; border-radius: 4px; }
 /* 笔记/文章内链接：悬停显示手型光标（contenteditable 默认是文本光标，链接不可见可点，
    用户无从判断「这个 URL 能点」）；非链接区域保持文本光标不变 */
-.editor a, .article-content a { cursor: pointer; }
+.editor a { cursor: pointer; }
 
 /* 代码/JSON 块（编辑器内）：等宽 + 保留格式 + 浅色底，横向可滚动 */
 .editor pre {
@@ -276,8 +289,9 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 }
 .img-fallback:hover { background: #ECEAE4; color: #5F5E5A; }
 
-/* ===== 文章阅读面板（覆盖在编辑区上，自带返回/刷新）===== */
-.articles-pane {
+/* ===== 注册记录（原「文章」面板位置，文章拉取已下线）=====
+   [hidden] 防线：这里绝不覆盖 hidden 的 display。 */
+.records-pane {
   position: absolute;
   inset: 0;
   background: #FFFFFF;
@@ -286,88 +300,177 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   flex-direction: column;
   overflow: hidden;
 }
-.articles-head {
+.rec-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 10px 14px 8px;
   border-bottom: 0.5px solid #E2E0DA;
   background: #FFFFFF;
   flex: none;
 }
-.articles-title { font-size: 15px; font-weight: 600; flex: 1; }
-.article-list { flex: 1; overflow-y: auto; padding: 8px 12px; }
-.article-item {
-  padding: 10px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  border: 0.5px solid transparent;
-}
-.article-item:hover { background: #F7F6F2; border-color: #E2E0DA; }
-.article-item-title { font-size: 13px; font-weight: 500; }
-.article-item-time { font-size: 11px; color: #888780; margin-top: 3px; }
-.article-empty { color: #888780; font-size: 12px; padding: 24px 12px; text-align: center; line-height: 1.9; }
-.article-tip { font-size: 11px; color: #B4B2A9; }
-
-.article-reader {
-  position: absolute;
-  inset: 0;
-  background: #FFFFFF;
-  z-index: 16;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.article-reader-bar {
-  padding: 8px 12px;
-  border-bottom: 0.5px solid #E2E0DA;
-  flex: none;
-}
-.article-reader-body { flex: 1; overflow-y: auto; padding: 16px 22px 32px; }
-.article-title { font-size: 20px; margin: 0 0 4px; }
-.article-meta { font-size: 11px; color: #888780; margin-bottom: 14px; }
-.article-content { font-size: 13px; line-height: 1.8; word-break: break-word; }
-.article-content h1 { font-size: 18px; margin: 18px 0 8px; }
-.article-content h2 { font-size: 16px; margin: 16px 0 8px; }
-.article-content h3 { font-size: 14px; margin: 14px 0 6px; }
-.article-content p { margin: 8px 0; }
-.article-content pre {
-  background: #F7F6F2;
-  border: 0.5px solid #E2E0DA;
-  border-radius: 6px;
-  padding: 10px 12px;
-  overflow-x: auto;
-  font-size: 12px;
-}
-.article-content code {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, monospace;
-  font-size: 12px;
-  background: #F1EFE8;
-  border-radius: 4px;
-  padding: 1px 5px;
-}
-.article-content pre code { background: none; padding: 0; }
-.article-content blockquote {
-  margin: 8px 0;
-  padding: 4px 12px;
-  border-left: 3px solid #D85A30;
-  background: #FBFAF8;
+.rec-back {
+  font: inherit;
+  font-size: 11px;
   color: #5F5E5A;
+  background: #FFFFFF;
+  border: 0.5px solid #DDD9CE;
+  border-radius: 6px;
+  padding: 2px 8px;
+  cursor: pointer;
 }
-.article-content ul, .article-content ol { margin: 8px 0; padding-left: 22px; }
-.article-content li { margin: 3px 0; }
-.article-content hr { border: none; border-top: 0.5px solid #E2E0DA; margin: 14px 0; }
-.article-content a { color: #185FA5; }
-/* 文章内图片：跟随文章面板大小，可点击放大（灯箱由 JS 行内样式实现） */
-.article-content img {
-  max-width: 100% !important;
-  max-height: 60vh !important;
-  height: auto !important;
-  display: block;
-  margin: 8px 0;
+.rec-back:hover { background: #FBFAF8; color: #2C2C2A; }
+.rec-title { font-size: 15px; font-weight: 600; color: #2C2C2A; }
+.rec-count { font-size: 11px; color: #888780; }
+.chips-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 9px 14px 8px;
+  border-bottom: 0.5px solid #E2E0DA;
+  flex: none;
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.rec-chips { padding-top: 8px; }
+.rec-list { flex: 1; overflow-y: auto; padding: 2px 12px 20px; }
+.rec-item { padding: 9px 2px 10px; border-bottom: 0.5px solid #F1EFE8; }
+.rec-item.editing .reg-form { margin-top: 0; }
+.rec-top { display: flex; align-items: center; gap: 7px; }
+.rec-time { font-size: 11px; color: #888780; }
+.rec-ops { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.rec-src { margin-top: 4px; font-size: 12px; color: #888780; }
+.rec-src-link {
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #2C2C2A;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
+  word-break: break-word;
+}
+.rec-src-link:hover { color: #185FA5; text-decoration: underline; }
+.rec-addr { margin-top: 3px; font-size: 12px; color: #5F5E5A; word-break: break-all; }
+.rec-addr a { color: #185FA5; text-decoration: none; }
+.rec-addr a:hover { text-decoration: underline; }
+.rec-empty { padding: 44px 0; text-align: center; font-size: 12px; color: #888780; }
+.rec-empty-sub { margin-top: 4px; font-size: 11px; color: #B4B2A9; }
+
+/* 登记 / 编辑共用表单 */
+.reg-form {
+  margin-top: 8px;
+  padding: 9px 10px 10px;
+  background: #FFFFFF;
+  border: 1px solid #C7DCEF;
+  border-radius: 7px;
+}
+.reg-form-title { font-size: 11.5px; font-weight: 600; color: #185FA5; margin-bottom: 7px; }
+.reg-row { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; }
+.reg-label { flex: none; width: 52px; font-size: 11.5px; color: #6B6A65; }
+.reg-input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 0.5px solid #D3D1C7;
+  border-radius: 6px;
+  outline: none;
+  background: #FFFFFF;
+  color: #2C2C2A;
+}
+.reg-input:focus { border-color: #185FA5; box-shadow: 0 0 0 2px rgba(24, 95, 165, 0.12); }
+.reg-methods { display: flex; flex-wrap: wrap; gap: 5px; }
+.method-chip {
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 0.5px solid #D3D1C7;
+  background: #FFFFFF;
+  color: #5F5E5A;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.method-chip:hover { border-color: #B4B2A9; color: #2C2C2A; }
+.method-chip.on { background: #E8F1FA; border-color: #185FA5; color: #185FA5; font-weight: 600; }
+.reg-tip { font-size: 10.5px; color: #888780; margin: 2px 0 8px 59px; }
+.reg-error { font-size: 11px; color: #A32D2D; margin: 2px 0 8px 59px; }
+.reg-form-actions { display: flex; gap: 6px; margin-left: 59px; }
+.reg-form-btn { padding: 2px 11px; font-size: 12px; border-radius: 6px; }
+.reg-form-btn.primary { background: #185FA5; border-color: #185FA5; color: #FFFFFF; font-weight: 600; }
+.reg-form-btn.primary:hover { background: #134C86; border-color: #134C86; }
+
+/* 消息详情已登记绿色条 / 方法标签 / 链接按钮 */
+.reg-saved {
+  margin-top: 8px;
+  padding: 6px 9px;
+  background: #EAF5F0;
+  border: 0.5px solid #BFE3D4;
+  border-radius: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.reg-saved-tag { color: #0F6E56; font-weight: 600; font-size: 11.5px; flex: none; }
+.reg-saved a { color: #185FA5; text-decoration: none; word-break: break-all; }
+.reg-saved a:hover { text-decoration: underline; }
+.link-btn {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 11.5px;
+  color: #185FA5;
+  cursor: pointer;
+  flex: none;
+}
+.link-btn:hover { text-decoration: underline; }
+.link-btn.danger { color: #A32D2D; }
+.mini-btn {
+  font: inherit;
+  font-size: 10.5px;
+  color: #5F5E5A;
+  background: #FBFAF8;
+  border: 0.5px solid #DDD9CE;
+  border-radius: 5px;
+  padding: 0 6px;
+  cursor: pointer;
+  margin-left: 4px;
+}
+.mini-btn:hover { border-color: #B4B2A9; color: #2C2C2A; }
+.method-tag {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  line-height: 1.6;
+  padding: 0 6px;
   border-radius: 4px;
-  cursor: zoom-in;
+  flex: none;
 }
+.method-tag.m-google { background: #E8F1FA; color: #185FA5; }
+.method-tag.m-email { background: #F1EFE8; color: #5F5E5A; }
+.method-tag.m-linux { background: #FFF3E2; color: #9A6700; }
+.method-tag.m-github { background: #EFEFED; color: #2C2C2A; }
+.method-tag.m-phone { background: #E1F5EE; color: #0F6E56; }
+.rec-del-confirm {
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  border: 0.5px solid #A32D2D;
+  background: #A32D2D;
+  color: #FFFFFF;
+  cursor: pointer;
+}
+.rec-del-confirm:hover { background: #8F2525; }
 
 .chip {
   background: #F1EFE8;
@@ -487,7 +590,7 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
 
 /* ===== 消息箱折叠列表（v0.6.9：精简单视图，无头部/无返回按钮，计数跟在类目行后）=====
    折叠态/分组态按 msg id 记在内存，不写进 contenteditable 笔记（白名单清洗会剥掉 class/data-*）。
-   与 .articles-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
+   与 .records-pane 同属 [hidden] 防线：绝不在这里覆盖 hidden 的 display。 */
 .inbox-pane {
   flex: 1;
   min-height: 0;
@@ -638,6 +741,7 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   scroll-margin-top: 62px;
 }
 .inbox-item-time { font-size: 11px; color: #888780; line-height: 1.5; user-select: none; }
+.reg-mark { margin-left: 8px; font-size: 11px; color: #0F6E56; font-weight: 500; }
 .inbox-item-badge {
   display: inline-block;
   margin-top: 2px;
@@ -680,6 +784,8 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   border-top: 0.5px solid #E2E0DA;
 }
 .inbox-actions .tool-btn { padding: 3px 10px; font-size: 12px; }
+.inbox-reg-btn { background: #185FA5; border-color: #185FA5; color: #FFFFFF; font-weight: 600; }
+.inbox-reg-btn:hover { background: #134C86; border-color: #134C86; }
 .inbox-del-btn { color: #A32D2D; border-color: #E8B4B4; }
 .inbox-del-btn.confirm { background: #A32D2D; border-color: #A32D2D; color: #FFFFFF; font-weight: 600; }
 .inbox-del-btn.confirm:hover { background: #8F2525; border-color: #8F2525; }
