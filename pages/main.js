@@ -16,7 +16,7 @@ import {
 import {
   REG_NOTE_TITLE, readRegState, writeRegState, parseRegisterRecords,
   upsertRegisterRecordBlock, removeRegisterRecordBlock, validateRegDraft,
-  defaultRegisterAddress, newRegisterRecordId, formatRegisterTime,
+  defaultRegisterAddress, newRegisterRecordId, formatRegisterTime, addRegTombstone,
 } from '../lib/register-records.js';
 import { renderRecordsView } from '../lib/register-view.js';
 import { jsonBlockHtml, codeBlockHtml } from '../lib/codeblock.js';
@@ -315,17 +315,38 @@ function renderList(filter = '') {
   updateRegBadge();
 }
 
+// 切换序号（v0.7.4，走查第 3 条）：selectNote 内有 await（persist / getNote），
+// 期间用户可能又点了另一篇笔记。每次进入自增，await 后序号不一致即放弃本次切换，
+// 避免较早的请求晚返回时把编辑区/currentId 改回旧目标（快速连点或异步取笔记时串文）。
+let selectSeq = 0;
+
 async function selectNote(id) {
+  const seq = ++selectSeq;
   // 切换前先把旧笔记的未保存修改落盘（防抖定时器可能还没到时间），
   // 否则旧笔记的最近输入会丢——用户感知"刚输入的内容不见了"
   if (currentId && currentNote && currentId !== id) await persist();
+  if (seq !== selectSeq) return;
   // 点左侧页签离开消息视图 → 恢复编辑区显示；消息视图本身由下方 setInboxView(true) 接管
   if (inboxOpen && id !== inboxNoteId) setInboxView(false);
   if (recordsOpen) closeRecords();
   if (noteDeleteConfirmId) clearNoteDeleteConfirm();
+  let note = notesCache[id] || null;
+  if (!note) {
+    // 目标不在内存缓存（跨窗口新建/存储刚被替换）才需要异步取。
+    // 此 await 期间绝不改 currentId：编辑区里仍是旧笔记，用户此时输入/persist
+    // 必须继续写回旧笔记，而不是把旧正文写进目标笔记。
+    try { note = await getNote(id); } catch (_) { note = null; }
+    if (seq !== selectSeq) return;
+    // 取笔记期间旧笔记可能又有未保存输入（防抖计时中）：先落回旧笔记，再执行切换
+    if (persistTimer) {
+      await persist();
+      if (seq !== selectSeq) return;
+    }
+  }
+  if (!note) { renderList($('search').value); return; }
   currentId = id;
-  currentNote = notesCache[id] || (await getNote(id));
-  if (currentNote) {
+  currentNote = note;
+  {
     $('title').value = currentNote.title || '';
     const raw = currentNote.content || '';
     const clean = sanitizeContent(raw, { thumbImg: true });
@@ -336,12 +357,14 @@ async function selectNote(id) {
       currentNote.updatedAt = Date.now();
       notesCache[currentId] = currentNote;
       await chrome.storage.local.set({ notes: { ...notesCache } });
+      if (seq !== selectSeq) return;
       if (settings && settings.ak) scheduleSync(currentId, settings, setStatus);
     }
     // 历史假阳性：此处曾无条件 setStatus(settings && settings.ak ? 'synced' : 'local')，
     // 只要配了 AK 就绿灯，哪怕从未推送 / 推送失败 / 本地有新改动。
     // 改为只读判定持久化戳：七牛笔记 + 索引全链路成功后才可能显示"已同步"
     setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
+    if (seq !== selectSeq) return;
     if (isInboxNote(currentNote)) setInboxView(true);
   }
   renderList($('search').value);
@@ -566,6 +589,9 @@ const PASTE_MAX_EDGE = 1600;
 // （浮层/脚本/外链卡片拦掉），但保留字体样式（加粗/斜体/颜色/字号等）
 $('editor').addEventListener('paste', async (e) => {
   e.preventDefault();
+  // v0.7.4（走查第 3 条）：粘贴开始时绑定目标笔记。图片要经过两次异步压缩（FileReader +
+  // Image 解码 + canvas），期间用户可能切换笔记；不绑定的话图片会插进/存到切换后的笔记里。
+  const targetId = currentId;
   const cd = e.clipboardData;
   const items = cd && cd.items;
   if (items) {
@@ -576,6 +602,11 @@ $('editor').addEventListener('paste', async (e) => {
         // 行内只放缩略图；原图存独立键 img:<id>，点击时懒加载
         const thumb = await downscaleImage(file, PASTE_THUMB_EDGE);
         const orig = await downscaleImage(file, PASTE_MAX_EDGE);
+        // 目的笔记已切换/已删除：放弃插入，也不写 img: 原图键（避免孤儿数据）
+        if (!targetId || currentId !== targetId || !currentNote || currentNote.deleted) {
+          showMsgTip('已切换笔记，粘贴的图片未插入', true, 2500);
+          return;
+        }
         const imgId = 'img_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         editor.el.focus();
         try {
@@ -750,7 +781,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.3';
+document.title = '浏览器笔记 v0.7.4';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -1183,6 +1214,8 @@ async function unregisterByMsgId(msgId) {
     showMsgTip('取消登记失败：' + r.error, true);
     return;
   }
+  // 墓碑：并发合并时防止另一台未同步到删除的设备把这条记录带回来
+  try { await addRegTombstone(rec.id); } catch (_) { /* 墓碑写失败不阻断取消登记 */ }
   renderInboxView();
   showMsgTip('已取消登记', false, 1800);
 }
@@ -1232,6 +1265,8 @@ async function deleteRecord(id) {
     renderRecords();
     return;
   }
+  // 墓碑：并发合并时防止另一台未同步到删除的设备把这条记录带回来
+  try { await addRegTombstone(rec.id); } catch (_) { /* 墓碑写失败不阻断删除 */ }
   if (recordFilter !== '全部' && !currentRegisterRecords().some((x) => x.method === recordFilter)) {
     recordFilter = '全部';
   }
