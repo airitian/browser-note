@@ -1,5 +1,5 @@
 import {
-  listNotes, getNote, getNotes, upsertNote, getSettings, onNotesChanged,
+  listNotes, getNote, getNotes, upsertNote, getSettings, onNotesChanged, writeNotesMerged,
 } from '../lib/storage.js';
 import { Editor, sanitizeContent, NOTE_IMG_STYLE } from '../lib/editor.js';
 import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchChangelog, maybeBackup, listSnapshots, rollbackTo, addPendingSnapshot } from '../lib/sync.js';
@@ -7,7 +7,7 @@ import { markGithubPullOk, requestFullBackup } from '../lib/github-backup.js';
 import {
   readInboxState, writeInboxState, pullInboxMessages, buildMessageBlockHtml,
   scanTombstones, filterNewItems, mergeInNoteIds, cleanupLegacyKeys, INBOX_NOTE_TITLE,
-  captureSelectionOffsets, restoreSelectionOffsets,
+  markSupersededInHtml, captureSelectionOffsets, restoreSelectionOffsets,
 } from '../lib/messages.js';
 import {
   parseInboxEntries, htmlToLines, renderInboxEntries, renderInboxChips, summarizeInbox,
@@ -155,8 +155,16 @@ function setInboxView(open) {
 
 // 消息箱笔记判定：以状态里的 noteId 为唯一权威，避免仅凭标题误隐藏用户自建的同名笔记。
 // 仅当状态尚无 noteId 时，才用「专用标题 + 消息标记行」兜底识别旧版遗留消息箱。
-function isInboxNote(n) {
+// v0.7.5（走查第 8 条）：noteId 命中的笔记还必须「看起来像消息箱」（专用标题或含
+// 消息标记），状态损坏/笔记被改作他用时不再把一篇普通笔记当成消息箱隐藏掉。
+function looksLikeInboxNote(n) {
   if (!n || n.deleted) return false;
+  if ((n.title || '') === INBOX_NOTE_TITLE) return true;
+  return /<!--\s*msg:/.test(n.content || '');
+}
+
+function isInboxNote(n) {
+  if (!looksLikeInboxNote(n)) return false;
   if (inboxNoteId) return n.id === inboxNoteId;
   return (n.title || '') === INBOX_NOTE_TITLE && /<!--\s*msg:/.test(n.content || '');
 }
@@ -189,7 +197,7 @@ function findRegNote() {
 }
 
 function findInboxNote() {
-  if (inboxNoteId && notesCache[inboxNoteId] && !notesCache[inboxNoteId].deleted) return notesCache[inboxNoteId];
+  if (inboxNoteId && notesCache[inboxNoteId] && looksLikeInboxNote(notesCache[inboxNoteId])) return notesCache[inboxNoteId];
   for (const n of Object.values(notesCache)) {
     if (n && !n.deleted && (n.title || '') === INBOX_NOTE_TITLE && /<!--\s*msg:/.test(n.content || '')) {
       inboxNoteId = n.id;
@@ -356,7 +364,8 @@ async function selectNote(id) {
       currentNote.content = clean;
       currentNote.updatedAt = Date.now();
       notesCache[currentId] = currentNote;
-      await chrome.storage.local.set({ notes: { ...notesCache } });
+      // v0.7.5（走查第 2 条）：整表写一律走合并写入，不再用内存旧快照覆盖其他窗口的改动
+      notesCache = await writeNotesMerged(notesCache);
       if (seq !== selectSeq) return;
       if (settings && settings.ak) scheduleSync(currentId, settings, setStatus);
     }
@@ -390,8 +399,8 @@ async function newNote() {
   editor.load('');
   renderList($('search').value);
   $('title').focus();
-  // 立即落盘（不再先 get 再 set）
-  await chrome.storage.local.set({ notes: { ...notesCache } });
+  // 立即落盘（合并写入：保留其他窗口刚写入的条目）
+  notesCache = await writeNotesMerged(notesCache);
   if (settings && settings.ak) {
     try {
       await recordChange(settings, { t: now, id, title: '(新建)', action: '创建' });
@@ -424,9 +433,11 @@ async function deleteNoteById(id) {
   if (resumeDraft) { clearTimeout(persistTimer); persistTimer = null; }
   deletingNoteId = id;
   try {
-    await chrome.storage.local.set({ notes: next });
+    // v0.7.5（走查第 2 条）：合并写入——删除墓碑按 updatedAt(now) 胜出，同时保留
+    // 其他窗口在此期间新建/更新的条目，不会用本窗口的旧快照把它们整表抹掉
+    const merged = await writeNotesMerged(next);
     // 兼容 storage 事件在 set 返回之前或之后送达。
-    if (notesCache[id] === prev) notesCache = next;
+    if (notesCache[id] === prev || notesCache[id]?.deleted) notesCache = merged;
   } catch (e) {
     if (resumeDraft && currentId === id) schedulePersist();
     renderList($('search').value);
@@ -488,8 +499,9 @@ async function persist() {
   currentNote.content = nextContent;
   currentNote.updatedAt = Date.now();
   notesCache[currentId] = currentNote;
-  // 直接整表写入，去掉"先 get 后 set"的竞态窗口；弹窗关闭前也能尽快落盘
-  await chrome.storage.local.set({ notes: { ...notesCache } });
+  // 整表写入走 storage.js 的串行合并入口（v0.7.5，走查第 2 条）：本窗口编辑（updatedAt
+  // 最新）覆盖存储里的同 id 旧版，同时保留其他窗口新增/更新的条目，不再用旧快照整表覆盖
+  notesCache = await writeNotesMerged(notesCache);
   if (settings && settings.ak) scheduleSync(currentId, settings, setStatus);
   // 不在这里重排列表：编号按创建时间固定，输入过程中重渲染只会让编号无谓跳动
 }
@@ -562,7 +574,12 @@ async function autoPullOnFocus() {
 // 弹窗关闭/隐藏时补一次保存，并通知后台 SW 立即补推（防抖定时器随弹窗关闭会死掉）。
 // persist 的存储写入同样可能因上下文失效被拒，卸载路径上静默吞掉，不产生未处理 rejection
 window.addEventListener('pagehide', () => { persist().catch(() => {}); flushSyncSafe(); });
-window.addEventListener('blur', () => { windowWasAway = true; });
+window.addEventListener('blur', () => {
+  windowWasAway = true;
+  // v0.7.5（走查第 10 条）：窗口失焦（如切到设置页点「回退」）时把防抖中的草稿落盘，
+  // 避免另一个上下文的回退安全网快照拿不到最新输入、或回退后被旧草稿覆盖
+  persist().catch(() => {});
+});
 window.addEventListener('focus', () => {
   if (windowWasAway) {
     windowWasAway = false;
@@ -781,7 +798,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.4';
+document.title = '浏览器笔记 v0.7.5';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -1113,7 +1130,8 @@ async function persistRegNoteNext(buildNext) {
     note = { id: uid(), title: REG_NOTE_TITLE, content: next, createdAt: now, updatedAt: now, deleted: false };
     notesCache[note.id] = note;
     try {
-      await chrome.storage.local.set({ notes: { ...notesCache } });
+      // 合并写入（v0.7.5，走查第 2 条）：保留其他窗口新建/更新的条目
+      notesCache = await writeNotesMerged(notesCache);
     } catch (e) {
       delete notesCache[note.id];
       return { ok: false, error: (e && e.message) || String(e) };
@@ -1132,7 +1150,8 @@ async function persistRegNoteNext(buildNext) {
   note.updatedAt = Date.now();
   notesCache[note.id] = note;
   try {
-    await chrome.storage.local.set({ notes: { ...notesCache } });
+    // 合并写入（v0.7.5，走查第 2 条）
+    notesCache = await writeNotesMerged(notesCache);
   } catch (e) {
     note.content = prevContent;
     note.updatedAt = prevUpdatedAt;
@@ -1439,7 +1458,8 @@ async function saveInboxEdit(id, editEl) {
   inboxEditingId = '';
   inboxDraft = null;
   try {
-    await chrome.storage.local.set({ notes: { ...notesCache } });
+    // 合并写入（v0.7.5，走查第 2 条）：保留其他窗口新增/更新的笔记
+    notesCache = await writeNotesMerged(notesCache);
   } catch (e) {
     note.content = prev;
     notesCache[note.id] = note;
@@ -1487,7 +1507,8 @@ async function deleteInboxEntry(id) {
   inboxDraft = null;
   if (inboxRegFormId === id) resetInboxRegForm();
   try {
-    await chrome.storage.local.set({ notes: { ...notesCache } });
+    // 合并写入（v0.7.5，走查第 2 条）：保留其他窗口新增/更新的笔记
+    notesCache = await writeNotesMerged(notesCache);
   } catch (e) {
     note.content = prev;
     notesCache[note.id] = note;
@@ -1561,7 +1582,17 @@ async function doPullInbox() {
     }
     await persist(); // 网络往返期间的输入再落一次盘，之后同步计算直到 editor.load()
     const state = r.state;
+    // v0.7.5（走查第 8 条）：state.noteId 指向的笔记必须真的像消息箱（专用标题或含消息
+    // 标记）；状态损坏/笔记被改作他用时不能把消息灌进一篇普通笔记。
     let note = state.noteId ? notesCache[state.noteId] : null;
+    if (note && !looksLikeInboxNote(note)) note = null;
+    // 状态丢失/被清空（noteId 为空或指向已删笔记）时，先接管按「专用标题 + 消息标记」
+    // 兜底识别的旧消息箱笔记，而不是新建第二篇——旧版会新建，新笔记接管 noteId 后
+    // 旧篇（仍带全部历史消息）按「有 noteId 只认 noteId」的判定变成普通笔记暴露在列表里。
+    if (!note || note.deleted) {
+      const legacy = findInboxNote();
+      if (legacy && legacy.id !== state.noteId) note = legacy;
+    }
     const rebuilt = !note || note.deleted;
     if (rebuilt) note = createInboxNote();
 
@@ -1577,6 +1608,12 @@ async function doPullInbox() {
     // 去重第二道：HTML 里已有同一 <!-- msg:id --> 标记的条目不再追加（状态表过期也不重复落块）
     const freshItems = filterNewItems(r.items, html);
     if (freshItems.length) html += freshItems.map(buildMessageBlockHtml).join('');
+    // v0.7.5（走查第 14 条）：更正条目 supersedes 的旧消息已在笔记里的，给旧块打
+    // 「⚠️已被更正」标记（不删改用户内容），新块自身带「⚠️ 更正旧消息：…」行
+    if (Array.isArray(r.supersededIds) && r.supersededIds.length) {
+      const mk = markSupersededInHtml(html, r.supersededIds);
+      if (mk.marked.length) html = mk.html;
+    }
     const contentChanged = rebuilt || html !== prevContent;
 
     const isCurrent = currentId === note.id;
@@ -1597,7 +1634,8 @@ async function doPullInbox() {
       }
       const snapshot = { ...notesCache, [note.id]: note };
       try {
-        await chrome.storage.local.set({ notes: snapshot });
+        // 合并写入（v0.7.5，走查第 2 条）：保留其他窗口新增/更新的笔记，不用旧快照整表覆盖
+        notesCache = await writeNotesMerged(snapshot);
       } catch (e) {
         note.content = prevContent;
         // 新建的消息箱笔记从未落盘：必须从内存缓存移除，否则后续 selectNote()/persist()
@@ -1615,7 +1653,6 @@ async function doPullInbox() {
         syncInboxNoteId({ noteId: persistedNoteId });
         return { ok: false, reason };
       }
-      notesCache = snapshot;
     }
 
     nextState.noteId = note.id;
@@ -1761,6 +1798,9 @@ async function renderSnapList(s, list) {
       if (!ok) return;
       btn.disabled = true;
       try {
+        // v0.7.5（走查第 10 条）：先把防抖中的未保存草稿落盘——否则安全网快照里没有它，
+        // 回退替换本地 notes 时这段刚输入的内容会一起丢失
+        try { await persist(); } catch (_) { /* 草稿落盘失败不阻断回退 */ }
         const r = await rollbackTo(s, e.at);
         if (r.safety) await addPendingSnapshot(r.safety); // 安全网快照同样顶着延迟立即显示
         showLogTip(`已回退：恢复 ${r.restored} 条`
@@ -1916,7 +1956,9 @@ if (chrome.storage && chrome.storage.onChanged) {
       dirty = true;
     }
   }
-  if (dirty) await chrome.storage.local.set({ notes: { ...notesCache } });
+  // 合并写入（v0.7.5，走查第 2 条）：启动清洗只应更新被清洗的条目，不能用启动时读到的
+  // 旧快照把这段时间其他窗口刚写入的条目抹掉
+  if (dirty) notesCache = await writeNotesMerged(notesCache);
   // 图片原图 GC：回收已删除/已替换笔记中不再被引用的 img:<id> 存储键，避免无限膨胀
   try {
     const referenced = new Set();
