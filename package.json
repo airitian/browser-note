@@ -5,6 +5,6 @@
   "type": "module",
   "description": "本地优先 + 七牛云同步的 Chrome 笔记扩展（零构建原生 ESM）",
   "scripts": {
-    "check": "find . -path ./node_modules -prune -o -name '*.js' -print | sort | xargs -n1 node --check"
+    "check": "find . -path ./node_modules -prune -o -name '*.js' -print | sort | xargs -n1 node --check && node scripts/check-imports.mjs"
   }
 }
