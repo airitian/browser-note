@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "浏览器笔记",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "description": "本地优先 + 七牛云同步的笔记扩展：可缩放窗口 + 消息箱与注册记录",
   "permissions": [
     "storage",

@@ -6,7 +6,7 @@ import { scheduleSync, pullSync, pushAll, readSyncStatus, recordChange, fetchCha
 import { markGithubPullOk, requestFullBackup } from '../lib/github-backup.js';
 import {
   readInboxState, writeInboxState, pullInboxMessages, buildMessageBlockHtml,
-  scanTombstones, cleanupLegacyKeys, INBOX_NOTE_TITLE,
+  scanTombstones, filterNewItems, mergeInNoteIds, cleanupLegacyKeys, INBOX_NOTE_TITLE,
   captureSelectionOffsets, restoreSelectionOffsets,
 } from '../lib/messages.js';
 import {
@@ -454,8 +454,15 @@ async function persist() {
   if (deletingNoteId) { schedulePersist(); return; }
   // 消息折叠视图下 #editor 隐藏、不承载权威内容；禁止整表写把消息箱覆盖成旧/空内容
   if (inboxOpen) return;
-  currentNote.title = $('title').value;
-  currentNote.content = editor.getContent();
+  const nextTitle = $('title').value;
+  const nextContent = editor.getContent();
+  // v0.7.3：没有实际改动的保存直接返回——不刷新 updatedAt、不整表写、不触发同步。
+  // 历史问题：blur / 切笔记 / 刷新 / 关窗都会调用 persist()，旧版无条件把 updatedAt
+  // 顶到当前时间 → 本机没编辑也比云端新 → 切回窗口 autoPullOnFocus 的 LWW
+  // 永远拿不到另一台浏览器刚推上来的更新。
+  if (nextTitle === (currentNote.title || '') && nextContent === (currentNote.content || '')) return;
+  currentNote.title = nextTitle;
+  currentNote.content = nextContent;
   currentNote.updatedAt = Date.now();
   notesCache[currentId] = currentNote;
   // 直接整表写入，去掉"先 get 后 set"的竞态窗口；弹窗关闭前也能尽快落盘
@@ -743,7 +750,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.2';
+document.title = '浏览器笔记 v0.7.3';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -1454,18 +1461,14 @@ async function deleteInboxEntry(id) {
     return;
   }
   // 墓碑防复活：scanTombstones 对零标记行遵守 gate='no-markers' 不批量误判；
-  // 此处是用户明确删除单个 id，no-markers 时只精确移动这一个 id。
+  // 此处是用户明确删除单个 id：无论快照是否记录过它（含 no-markers / 旧版状态），
+  // 都必须精确把该 id 移入 deletedIds，避免被当成幽灵 id 下次重拉复活。
   try {
     const st = await readInboxState();
-    const t = scanTombstones(next, st);
-    let nextState = t.state;
-    if (t.gate === 'no-markers') {
-      nextState = {
-        ...nextState,
-        pulledIds: nextState.pulledIds.filter((x) => x !== id),
-        deletedIds: nextState.deletedIds.includes(id) ? nextState.deletedIds : [...nextState.deletedIds, id],
-      };
-    }
+    const nextState = scanTombstones(next, st).state;
+    nextState.pulledIds = nextState.pulledIds.filter((x) => x !== id);
+    if (!nextState.deletedIds.includes(id)) nextState.deletedIds.push(id);
+    if (Array.isArray(nextState.inNoteIds)) nextState.inNoteIds = nextState.inNoteIds.filter((x) => x !== id);
     await writeInboxState(nextState);
   } catch (_) { /* 状态写失败不阻断删除，下次拉取墓碑扫描兜底 */ }
   if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
@@ -1508,11 +1511,18 @@ async function doPullInbox() {
     await persist(); // 先把用户未保存输入落盘
     const r = await pullInboxMessages();
     if (!r.ok) {
-      try { await writeInboxState({ ...r.state, lastPullError: r.reason || '拉取失败' }); } catch (_) { /* 忽略 */ }
-      syncInboxNoteId(r.state);
-      showMsgTip(r.reason || '拉取失败', true);
+      const reason = r.reason || '拉取失败';
+      // 失败只允许改 lastPullError：返回没带 state（如配置/状态读取失败）时回退读当前状态，
+      // 两者都拿不到就什么都不写——绝不能用空对象覆盖 noteId/pulledIds/deletedIds
+      let base = r.state || null;
+      if (!base) { try { base = await readInboxState(); } catch (_) { /* 读不到状态就不写 */ } }
+      if (base) {
+        try { await writeInboxState({ ...base, lastPullError: reason }); } catch (_) { /* 忽略 */ }
+        syncInboxNoteId(base);
+      }
+      showMsgTip(reason, true);
       await refreshInboxButton();
-      return r;
+      return { ...r, reason };
     }
     await persist(); // 网络往返期间的输入再落一次盘，之后同步计算直到 editor.load()
     const state = r.state;
@@ -1522,63 +1532,77 @@ async function doPullInbox() {
 
     const prevContent = note.content || '';
     let html = prevContent;
-    let nextState = { ...state, pulledIds: [...state.pulledIds], deletedIds: [...state.deletedIds] };
+    let nextState = {
+      ...state,
+      pulledIds: [...state.pulledIds],
+      deletedIds: [...state.deletedIds],
+      inNoteIds: Array.isArray(state.inNoteIds) ? [...state.inNoteIds] : null,
+    };
     if (!rebuilt) nextState = scanTombstones(html, nextState).state;
-    if (r.items.length) html += r.items.map(buildMessageBlockHtml).join('');
+    // 去重第二道：HTML 里已有同一 <!-- msg:id --> 标记的条目不再追加（状态表过期也不重复落块）
+    const freshItems = filterNewItems(r.items, html);
+    if (freshItems.length) html += freshItems.map(buildMessageBlockHtml).join('');
+    const contentChanged = rebuilt || html !== prevContent;
 
     const isCurrent = currentId === note.id;
     // 消息折叠视图下只重渲染 #inboxList（保留展开态），绝不把整篇笔记灌进 #editor；
     // 普通笔记视图仍走原 editor.load() + 光标恢复路径。
     const inboxDisplay = inboxOpen && isCurrent && isInboxNote(note);
-    const sel = isCurrent && !inboxDisplay ? captureSelectionOffsets(editor.el) : null;
-    note.content = html;
-    note.updatedAt = Date.now();
-    if (isCurrent) {
-      currentNote = note;
-      if (inboxDisplay) renderInboxView();
-      else {
-        editor.load(html);
-        if (sel) restoreSelectionOffsets(editor.el, sel);
-      }
-    }
-    const snapshot = { ...notesCache, [note.id]: note };
-    try {
-      await chrome.storage.local.set({ notes: snapshot });
-    } catch (e) {
-      note.content = prevContent;
-      // 新建的消息箱笔记从未落盘：必须从内存缓存移除，否则后续 selectNote()/persist()
-      // 会把这篇空笔记写出去，状态也不得指向它
-      if (rebuilt) delete notesCache[note.id];
+    if (contentChanged) {
+      const sel = isCurrent && !inboxDisplay ? captureSelectionOffsets(editor.el) : null;
+      note.content = html;
+      note.updatedAt = Date.now();
       if (isCurrent) {
+        currentNote = note;
         if (inboxDisplay) renderInboxView();
-        else editor.load(prevContent);
+        else {
+          editor.load(html);
+          if (sel) restoreSelectionOffsets(editor.el, sel);
+        }
       }
-      const reason = '写入本地存储失败（可能是 10MB 配额已满）：' + ((e && e.message) || e)
-        + '；本次消息未写入笔记';
-      showMsgTip(reason, true);
-      const persistedNoteId = rebuilt ? '' : note.id;
-      try { await writeInboxState({ ...nextState, noteId: persistedNoteId, lastPullError: reason }); } catch (_) { /* 忽略 */ }
-      syncInboxNoteId({ noteId: persistedNoteId });
-      return { ok: false, reason };
+      const snapshot = { ...notesCache, [note.id]: note };
+      try {
+        await chrome.storage.local.set({ notes: snapshot });
+      } catch (e) {
+        note.content = prevContent;
+        // 新建的消息箱笔记从未落盘：必须从内存缓存移除，否则后续 selectNote()/persist()
+        // 会把这篇空笔记写出去，状态也不得指向它
+        if (rebuilt) delete notesCache[note.id];
+        if (isCurrent) {
+          if (inboxDisplay) renderInboxView();
+          else editor.load(prevContent);
+        }
+        const reason = '写入本地存储失败（可能是 10MB 配额已满）：' + ((e && e.message) || e)
+          + '；本次消息未写入笔记';
+        showMsgTip(reason, true);
+        const persistedNoteId = rebuilt ? '' : note.id;
+        try { await writeInboxState({ ...nextState, noteId: persistedNoteId, lastPullError: reason }); } catch (_) { /* 忽略 */ }
+        syncInboxNoteId({ noteId: persistedNoteId });
+        return { ok: false, reason };
+      }
+      notesCache = snapshot;
     }
-    notesCache = snapshot;
 
     nextState.noteId = note.id;
     syncInboxNoteId(nextState); // 与状态写入同步更新内存标识，renderList 立即隐藏消息箱条目
     for (const it of r.items) if (!nextState.pulledIds.includes(it.id)) nextState.pulledIds.push(it.id);
+    // 记录已确认出现在笔记 HTML 里的 id 快照（含去重命中的旧标记），供下次墓碑扫描区分删块与幽灵 id
+    nextState.inNoteIds = mergeInNoteIds(nextState, html);
     nextState.lastPullAt = Date.now();
     nextState.lastPullError = '';
     try { await writeInboxState(nextState); }
     catch (e) { showMsgTip('消息已写入笔记，但去重状态保存失败：' + ((e && e.message) || e), true); }
 
     renderList($('search').value);
-    if (settings && settings.ak) scheduleSync(note.id, settings, setStatus);
-    const parts = [r.items.length ? '新增 ' + r.items.length + ' 条消息' : '没有新消息'];
+    // 无新内容（也没有重建笔记）时不刷新 updatedAt、不整表写：否则每次空拉取都会把
+    // 本机时间顶新，影响切回窗口时的 LWW 拉取与无谓的云端同步
+    if (contentChanged && settings && settings.ak) scheduleSync(note.id, settings, setStatus);
+    const parts = [freshItems.length ? '新增 ' + freshItems.length + ' 条消息' : '没有新消息'];
     if (rebuilt) parts.push('已重建「' + INBOX_NOTE_TITLE + '」笔记');
     for (const w of r.warnings || []) parts.push(w);
     showMsgTip(parts.join('；'));
-    await refreshInboxButton({ added: r.items.length });
-    return { ok: true, added: r.items.length, noteId: note.id };
+    await refreshInboxButton({ added: freshItems.length });
+    return { ok: true, added: freshItems.length, noteId: note.id };
   } catch (e) {
     const reason = '拉取消息异常：' + ((e && e.message) || e);
     showMsgTip(reason, true);
@@ -1793,6 +1817,22 @@ onNotesChanged((newVal) => {
   }
   renderList($('search').value);
 });
+
+// 设置页换七牛空间/密钥后，已打开的主窗口必须立刻改用新配置：否则内存里仍是旧
+// settings，之后每次自动保存都会按旧目标推送。目标变更时 saveSettings 已清掉
+// lastPullAt，新配置的首次推送仍要先成功拉取新空间才会被 ensurePulled 放行。
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local' || !changes.settings) return;
+    loadSettings()
+      .then(async () => {
+        if (currentId && currentNote) {
+          setStatus(await readSyncStatus(settings, { syncing: syncInFlight }));
+        }
+      })
+      .catch(() => { /* 设置重载失败不打断当前编辑 */ });
+  });
+}
 
 (async () => {
   // 一次性彻底清空（v0.3.0 重置）：本地 + 云端全部数据，每个版本只执行一次。
