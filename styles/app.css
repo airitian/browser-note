@@ -54,9 +54,14 @@ body.app-body.standalone { width: 100vw; height: 100vh; }
   margin: 2px 0;
   font-weight: 500;
   font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .note-item:hover { background: #ECEAE4; }
 .note-item.active { background: #FAECE7; border-left-color: #D85A30; }
+/* 长按删除确认态：条目变红显示「删」，4 秒内再点一次才真正删除 */
+.note-item.del-confirm { background: #FCEBEB; border-left-color: #A32D2D; color: #A32D2D; font-weight: 700; }
+.note-item.del-confirm:hover { background: #F7D6D6; }
 .ni-title {
   font-weight: 500;
   font-size: 13px;

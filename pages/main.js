@@ -66,6 +66,68 @@ let recordDeleteTimer = 0;
 let inboxGroupFilter = '全部';
 let inboxSubFilter = '全部';
 
+// ===== 左侧笔记目录：左键长按删除 =====
+// 交互：在目录条目上按住左键 ≥ NOTE_LONG_PRESS_MS → 条目进入红色「删」确认态，
+// 4 秒内再点一次该条目才真正删除（与消息/记录的行内二次确认一致，防误触）；
+// 提前松手、拖动、窗口失焦时取消；不用固定的点击冷却期，否则会吞掉快速确认。
+const NOTE_LONG_PRESS_MS = 600;
+const NOTE_LONG_PRESS_MOVE_PX = 8;
+const NOTE_DELETE_CONFIRM_MS = 4000;
+let noteDeleteConfirmId = '';
+let noteDeleteTimer = 0;
+let notePress = null;
+let suppressNoteClick = false;
+let deletingNoteId = '';
+
+function clearNoteDeleteConfirm() {
+  clearTimeout(noteDeleteTimer);
+  noteDeleteConfirmId = '';
+}
+
+function endNotePress() {
+  if (notePress) clearTimeout(notePress.timer);
+  notePress = null;
+}
+
+function cancelNoteGesture() {
+  if (!notePress && !noteDeleteConfirmId) return;
+  suppressNoteClick = !!notePress;
+  endNotePress();
+  clearNoteDeleteConfirm();
+  renderList($('search').value);
+}
+
+function beginNoteLongPress(id, e) {
+  if (e.button !== 0 || deletingNoteId) return;
+  // 避免编辑器 blur 保存导致按下与松手之间的目录节点被替换。
+  e.preventDefault();
+  endNotePress();
+  suppressNoteClick = false;
+  const timer = setTimeout(() => {
+    const n = notesCache[id];
+    if (!n || n.deleted || isInboxNote(n) || isRegNote(n)) return;
+    suppressNoteClick = true; // 同一次按压的松手不能充当确认，下一次按下立即解除
+    clearNoteDeleteConfirm();
+    noteDeleteConfirmId = id;
+    noteDeleteTimer = setTimeout(cancelNoteGesture, NOTE_DELETE_CONFIRM_MS);
+    renderList($('search').value);
+  }, NOTE_LONG_PRESS_MS);
+  notePress = { x: e.clientX, y: e.clientY, timer };
+}
+
+document.addEventListener('mouseup', () => {
+  endNotePress();
+  // 鼠标松手生成的 click 与 mouseup 在同一轮事件中；不影响后续独立点击。
+  if (suppressNoteClick) setTimeout(() => { suppressNoteClick = false; }, 0);
+});
+document.addEventListener('mousemove', (e) => {
+  if (notePress && Math.hypot(e.clientX - notePress.x, e.clientY - notePress.y) > NOTE_LONG_PRESS_MOVE_PX) {
+    cancelNoteGesture();
+  }
+});
+window.addEventListener('blur', cancelNoteGesture);
+document.addEventListener('mouseleave', cancelNoteGesture);
+
 // 切入/切出消息折叠视图：独立展示层显隐，绝不把折叠态写进笔记 HTML。
 function setInboxView(open) {
   inboxOpen = !!open;
@@ -224,12 +286,30 @@ function renderList(filter = '') {
   list.innerHTML = '';
   items.forEach(({ n, index }) => {
     const div = document.createElement('div');
-    div.className = 'note-item' + (n.id === currentId ? ' active' : '');
+    const confirming = noteDeleteConfirmId === n.id;
+    div.className = 'note-item' + (n.id === currentId ? ' active' : '') + (confirming ? ' del-confirm' : '');
+    div.dataset.noteId = n.id;
     // Array.from 取首个码点：emoji 等代理对字符不会被切成半个；纯空白标题按无标题处理
     const head = (n.title || '').trim();
-    div.textContent = head ? Array.from(head)[0] : String(index + 1);
-    div.title = (n.title || '(无标题)') + ' · ' + fmtTime(n.updatedAt);
-    div.onclick = () => selectNote(n.id);
+    div.textContent = confirming ? '删' : (head ? Array.from(head)[0] : String(index + 1));
+    div.title = confirming
+      ? '再点一次删除《' + (head || '(无标题)') + '》\n4 秒后自动取消'
+      : (head || '(无标题)') + ' · ' + fmtTime(n.updatedAt) + '\n长按左键可删除';
+    div.onmousedown = (e) => beginNoteLongPress(n.id, e);
+    div.onclick = (e) => {
+      if (e.button !== 0 || !div.isConnected || deletingNoteId || suppressNoteClick) return;
+      if (confirming && noteDeleteConfirmId === n.id) {
+        void deleteNoteById(n.id);
+        return;
+      }
+      if (noteDeleteConfirmId) clearNoteDeleteConfirm();
+      if (currentId === n.id) {
+        if (recordsOpen) closeRecords();
+        renderList($('search').value); // 不重载当前笔记，否则会覆盖防抖中的输入
+        return;
+      }
+      void selectNote(n.id);
+    };
     list.appendChild(div);
   });
   updateRegBadge();
@@ -242,6 +322,7 @@ async function selectNote(id) {
   // 点左侧页签离开消息视图 → 恢复编辑区显示；消息视图本身由下方 setInboxView(true) 接管
   if (inboxOpen && id !== inboxNoteId) setInboxView(false);
   if (recordsOpen) closeRecords();
+  if (noteDeleteConfirmId) clearNoteDeleteConfirm();
   currentId = id;
   currentNote = notesCache[id] || (await getNote(id));
   if (currentNote) {
@@ -266,14 +347,19 @@ async function selectNote(id) {
   renderList($('search').value);
 }
 
+function blankNote(now) {
+  return { id: uid(), title: '', content: '', createdAt: now, updatedAt: now, deleted: false };
+}
+
 async function newNote() {
   // 同上：新建前先保存旧笔记，防止防抖窗口内的输入丢失
   if (currentId && currentNote) await persist();
   if (recordsOpen) closeRecords();
+  if (noteDeleteConfirmId) clearNoteDeleteConfirm();
   setInboxView(false);
-  const id = uid();
   const now = Date.now();
-  const note = { id, title: '', content: '', createdAt: now, updatedAt: now, deleted: false };
+  const note = blankNote(now);
+  const id = note.id;
   notesCache[id] = note;
   currentId = id;
   currentNote = note;
@@ -290,16 +376,82 @@ async function newNote() {
   }
 }
 
+function latestOrdinaryNote(notes) {
+  return Object.values(notes)
+    .filter((n) => n && !n.deleted && !isInboxNote(n) && !isRegNote(n))
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+}
+
+// 删除一篇可见笔记（目录长按确认后调用）：不物理删除，改打 deleted 墓碑写回存储，
+// 随七牛同步/实时快照传播（LWW 让其他浏览器跟随删除，避免云端旧副本复活）。
+// 删除当前笔记时自动切到最近编辑的其他普通笔记；一篇不剩则新建空白笔记。
+async function deleteNoteById(id) {
+  const prev = notesCache[id];
+  if (deletingNoteId || noteDeleteConfirmId !== id || !prev || prev.deleted) return false;
+  if (isInboxNote(prev) || isRegNote(prev)) return false;
+  clearNoteDeleteConfirm();
+  endNotePress();
+  const now = Math.max(Date.now(), (Number(prev.updatedAt) || 0) + 1);
+  const next = { ...notesCache, [id]: { id, title: '', content: '', deleted: true, updatedAt: now } };
+  const fallback = latestOrdinaryNote(next);
+  // 补空白笔记和删除共用一次写入，配额不足时两者都不生效。
+  const blank = fallback ? null : blankNote(now);
+  if (blank) next[blank.id] = blank;
+  const resumeDraft = currentId === id && !!persistTimer;
+  if (resumeDraft) { clearTimeout(persistTimer); persistTimer = null; }
+  deletingNoteId = id;
+  try {
+    await chrome.storage.local.set({ notes: next });
+    // 兼容 storage 事件在 set 返回之前或之后送达。
+    if (notesCache[id] === prev) notesCache = next;
+  } catch (e) {
+    if (resumeDraft && currentId === id) schedulePersist();
+    renderList($('search').value);
+    setStatus('error', '删除失败：' + (e.message || e));
+    return false;
+  } finally {
+    deletingNoteId = '';
+  }
+  scheduleSync(id, settings, setStatus);
+  if (blank) scheduleSync(blank.id, settings, setStatus);
+  if (currentId === id) {
+    // 先断开旧引用，否则 selectNote 会把旧编辑区写回刚删除的笔记。
+    currentId = currentNote = null;
+    try {
+      await selectNote((fallback || blank).id);
+      if (blank) $('title').focus();
+    } catch (e) {
+      renderList($('search').value);
+      setStatus('error', '笔记已删除，切换失败：' + (e.message || e));
+    }
+  } else {
+    renderList($('search').value);
+  }
+  if (settings && settings.ak) {
+    try {
+      await recordChange(settings, { t: now, id, title: (prev.title || '').trim() || '(无标题)', action: '删除' });
+    } catch (e) {
+      console.warn('[browser-note] 笔记已删除，变更记录写入失败', e.message || e);
+    }
+  }
+  return true;
+}
+
 // 防抖保存：停输 500ms 才落盘（此前每次按键都整表写存储 + 重排列表，既卡又乱）
 let persistTimer = null;
 function schedulePersist() {
   clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => { persistTimer = null; void persist(); }, 500);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persist().catch((e) => setStatus('error', '保存失败：' + (e.message || e)));
+  }, 500);
 }
 
 async function persist() {
   if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
-  if (!currentId || !currentNote) return;
+  if (!currentId || !currentNote || currentNote.deleted || notesCache[currentId]?.deleted) return;
+  // 整表保存不能越过未完成的删除写入，否则会用旧列表覆盖删除标记。
+  if (deletingNoteId) { schedulePersist(); return; }
   // 消息折叠视图下 #editor 隐藏、不承载权威内容；禁止整表写把消息箱覆盖成旧/空内容
   if (inboxOpen) return;
   currentNote.title = $('title').value;
@@ -568,8 +720,12 @@ onClick('codeBtn', () => {
   persist();
 });
 
-onClick('newBtn', newNote);
-$('search').addEventListener('input', (e) => renderList(e.target.value));
+onClick('newBtn', () => { if (!deletingNoteId) return newNote(); });
+$('search').addEventListener('input', (e) => {
+  endNotePress();
+  clearNoteDeleteConfirm();
+  renderList(e.target.value);
+});
 
 // 紧急恢复快捷键：界面被异常内容（如外来浮层）卡住点不动时，
 // Ctrl+Shift+Backspace 直接清空当前笔记内容，让窗口立刻恢复可操作
@@ -587,7 +743,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.0';
+document.title = '浏览器笔记 v0.7.1';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -633,6 +789,7 @@ window.addEventListener('resize', () => {
 // Esc 返回链：关闭注册记录面板 → 关灯箱
 window.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
+  if (notePress || noteDeleteConfirmId) { cancelNoteGesture(); return; }
   if (recordsOpen) { closeRecords(); return; }
   closeLightbox();
 });
@@ -1556,13 +1713,11 @@ async function renderSnapList(s, list) {
         renderList($('search').value);
         // 回退后同样不得展示消息内容：当前停在消息箱/注册记录隐藏笔记时改选最近编辑的普通笔记，没有则新建空笔记
         const cur = currentId && notesCache[currentId];
-        if (cur && !isInboxNote(cur) && !isRegNote(cur)) {
+        if (cur && !cur.deleted && !isInboxNote(cur) && !isRegNote(cur)) {
           await selectNote(cur.id);
         } else {
-          const notes = Object.values(notesCache)
-            .filter((n) => n && !n.deleted && !isInboxNote(n) && !isRegNote(n))
-            .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-          if (notes.length) await selectNote(notes[0].id);
+          const fallback = latestOrdinaryNote(notesCache);
+          if (fallback) await selectNote(fallback.id);
           else await newNote();
         }
       } catch (err) {
@@ -1597,7 +1752,26 @@ onNotesChanged((newVal) => {
   // 同步当前笔记引用：别的窗口/外部写入替换 notes 时，persist() 不能继续用旧对象
   // 把新内容覆写回去；编辑区与外来正文确有差异且无待保存输入时同步显示
   const cur = currentId && notesCache[currentId];
-  if (cur) {
+  // 本窗口提交的删除由 deleteNoteById 负责切换，避免先绘制一帧没有选中项的列表。
+  if (cur?.deleted && deletingNoteId === currentId) return;
+  if (cur?.deleted) {
+    // 另一窗口删除当前笔记时，不能让旧编辑器继续向墓碑写入正文。
+    const fallback = latestOrdinaryNote(notesCache);
+    const draft = persistTimer && !inboxOpen ? { title: $('title').value, content: editor.getContent() } : null;
+    clearTimeout(persistTimer);
+    persistTimer = null;
+    currentId = currentNote = null;
+    if (draft) {
+      // 并发编辑：保留待保存的内容为新笔记，不复用被删 id。
+      currentNote = { ...blankNote(Date.now()), ...draft };
+      currentId = currentNote.id;
+      notesCache[currentId] = currentNote;
+      schedulePersist();
+    } else {
+      const switchNote = fallback ? selectNote(fallback.id) : newNote();
+      switchNote.catch((e) => setStatus('error', '删除后切换失败：' + (e.message || e)));
+    }
+  } else if (cur && !cur.deleted) {
     currentNote = cur;
     if (inboxOpen && isInboxNote(cur)) {
       // 消息视图由独立展示层渲染；不触碰隐藏的 #editor，也不打乱展开态
@@ -1613,6 +1787,10 @@ onNotesChanged((newVal) => {
     }
   }
   if (recordsOpen) renderRecords();
+  // 确认删除态指向的笔记被外部删掉/覆盖成墓碑时，及时撤掉红色确认态
+  if (noteDeleteConfirmId && (!notesCache[noteDeleteConfirmId] || notesCache[noteDeleteConfirmId].deleted)) {
+    clearNoteDeleteConfirm();
+  }
   renderList($('search').value);
 });
 
@@ -1650,6 +1828,11 @@ onNotesChanged((newVal) => {
   // 启动时清洗全部笔记内容（历史脏内容/外来浮层自动修复），有改动则落盘
   let dirty = false;
   for (const n of Object.values(notesCache)) {
+    if (n.deleted) {
+      // 旧同步通道可能只标 deleted、保留原正文；清掉内容但不改变删除时序。
+      if (n.title || n.content) { n.title = ''; n.content = ''; dirty = true; }
+      continue;
+    }
     const raw = n.content || '';
     const clean = sanitizeContent(raw, { thumbImg: true });
     if (clean !== raw) {
@@ -1713,12 +1896,7 @@ onNotesChanged((newVal) => {
       try { void requestFullBackup('daily'); } catch (_) { /* 同上：不阻塞启动 */ }
     }
   }
-  // 墓碑回收：清空/删除后可能从云端并入带 deleted 标记的空笔记，本地直接剔除
-  const dead = Object.keys(notesCache).filter((id) => notesCache[id] && notesCache[id].deleted);
-  if (dead.length) {
-    for (const id of dead) delete notesCache[id];
-    await chrome.storage.local.set({ notes: { ...notesCache } });
-  }
+  // 保留删除标记及时间戳。重启时直接剔除会让旧快照在下次拉取时恢复已删笔记。
   // 启动默认视图：消息箱是独立视图，只从 #msgBtn 进入；即使上次关闭时停在消息箱，
   // 打开扩展也不得直接显示消息内容。优先选最近编辑的普通笔记；没有则新建空笔记。
   // 这里不额外写盘/推送，沿用 selectNote 的既有语义。
