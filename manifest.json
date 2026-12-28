@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "浏览器笔记",
-  "version": "0.7.9",
+  "version": "0.7.10",
   "description": "本地优先 + 七牛云同步的笔记扩展：可缩放窗口 + 消息箱与注册记录",
   "permissions": [
     "storage",
@@ -15,6 +15,7 @@
     "https://rsf-na0.qiniuapi.com/*",
     "https://rsf-as0.qiniuapi.com/*",
     "https://rs.qiniuapi.com/*",
+    "https://*.qiniucs.com/*",
     "https://api.github.com/*"
   ],
   "action": {
