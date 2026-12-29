@@ -861,7 +861,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.11';
+document.title = '浏览器笔记 v0.7.12';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -1885,8 +1885,7 @@ onClick('menuLog', async () => {
   if (seq !== menuLogSeq || panel.hidden) return; // 加载期间已关/重开，旧结果丢弃
   // —— 变更记录区（结构映射，文本走 textContent 防 XSS）——
   let html = '';
-  if (log === null) html += '<div class="log-empty">变更记录加载失败</div>';
-  else if (!log.length) html += '<div class="log-empty">暂无变更记录</div>';
+  if (!log.length) html += '<div class="log-empty">暂无变更记录</div>';
   else html += log
     .map(() => '<div class="log-item"><span class="log-action"></span><span class="log-title"></span><div class="log-time"></div></div>')
     .join('');
@@ -2142,8 +2141,7 @@ if (chrome.storage && chrome.storage.onChanged) {
     // backupRecent/recordChange 内部另有同款 ensurePulled 闸门兜底 SW 定时路径
     if (pulledOk) {
       // 拉取成功信号落持久化戳：原 pulledOk 只是本 IIFE 的局部变量，SW 完全看不到，
-      // 后台路径可能在未拉取的浏览器上写云。github-backup.js 里还会用 resetStampAt
-      // 让清空前的旧戳作废——清空后必须重新拉取再备份。
+      // 后台路径可能在未拉取的浏览器上写云。
       try { await markGithubPullOk(); } catch (_) { /* 标记失败不阻塞启动 */ }
       try { await maybeBackup(settings); } catch (_) { /* 忽略：备份失败不阻塞启动 */ }
       // GitHub 每日全量兜底（v0.5.23）：① 只在 pulledOk 之后触发；② 内部按 UTC

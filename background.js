@@ -432,7 +432,6 @@ async function ensureSnapshotFresh() {
 }
 
 // 安装/更新/浏览器启动：重建 alarm + 快照补跑。
-// （v0.3.1 一次性清空机制已整套删除：重置早已完成，残留触发只剩误清风险）
 chrome.runtime.onInstalled.addListener(async () => {
   await safeEnsureAlarm();
   await ensureSnapshotFresh();

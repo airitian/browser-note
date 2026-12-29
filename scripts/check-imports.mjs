@@ -2,7 +2,7 @@
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname, normalize } from 'node:path';
 const files = [];
-(function walk(d) { for (const e of readdirSync(d, { withFileTypes: true })) { if (e.name === '.git' || e.name === 'node_modules') continue; const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.js') || e.name.endsWith('.mjs')) files.push(p); } })('.');
+(function walk(d) { for (const e of readdirSync(d, { withFileTypes: true })) { if (e.name === '.git' || e.name === 'node_modules' || e.name === '.workbuddy') continue; const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.js') || e.name.endsWith('.mjs')) files.push(p); } })('.');
 const exportsOf = new Map();
 for (const f of files) {
   const s = readFileSync(f, 'utf8'); const names = new Set();

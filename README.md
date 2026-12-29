@@ -114,17 +114,19 @@ SHA-256 派生值，挪目录就会换一个身份；`key` 字段就是为了消
 
   ```
   manifest.json     MV3 清单（service worker = background.js，module 类型）
-  background.js     后台：窗口管理、消息路由、每日备份调度、一次性清空
+  background.js     后台：窗口管理、消息路由、每小时快照与每日备份调度、推送重试
   lib/              storage 存储层 / sync 同步引擎 / qiniu 签名直传 /
                     editor 编辑器与内容清洗 / messages 消息解析 / inbox-view 消息箱视图 /
                     register-records 注册记录数据 / register-view 注册记录视图 /
+                    hidden-notes 隐藏笔记块级合并 / live 实时快照通道 /
                     codeblock 代码块 / config 配置
   pages/            main 主界面（action 入口 + ?mode=window 大窗）/ settings 设置页
   styles/           全部样式（app.css）
   ```
 
-- **缓存刷新约定**：HTML 引用的页面资源带 `?v=` 参数（如 `main.js?v=0.5.8.2`），改动后必须 bump，否则浏览器会 Serve 旧缓存
-- ⚠️ **一次性清空版本戳**：`lib/sync.js` 中的 `WIPE_STAMP` 是数据清空开关——**改动它会触发一次本地 + 云端全量清空**（这是防止旧版本脏数据复活的设计，清空执行权收口在 service worker，in-flight 串行）。日常迭代不要动它；升级 manifest `version` 不会触发清空
+- **缓存刷新约定**：HTML 引用的页面资源带 `?v=` 参数（与 manifest 版本同步），改动后必须 bump，否则浏览器会 Serve 旧缓存
+- **自检**：`npm run check`（逐文件 `node --check` + `scripts/check-imports.mjs` 核对跨文件具名导出；提交前必跑）
+- 七牛测试域名（`*.clouddn.com`）HTTPS 证书与域名不匹配，`lib/qiniu.js` 的 `downloadScheme` 对此类域名固定走 http、自定义域名走 https；CDN 不可用时自动回退 Kodo S3 兼容接口（`*.qiniucs.com`）下载
 
 ## 隐私与安全
 
