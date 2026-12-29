@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="../styles/app.css?v=0.7.13">
+  <link rel="stylesheet" href="../styles/app.css?v=0.7.14">
 </head>
 <body class="app-body">
   <div class="app">
@@ -15,12 +15,13 @@
         <input id="title" class="title-input" placeholder="无标题">
         <input id="search" class="search-input" type="text" placeholder="搜索">
         <span class="status" id="status">本地</span>
-        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.7.13</span>
+        <span class="ver" id="ver" title="版本号，用于确认扩展是否已重新加载">v0.7.14</span>
         <button class="tool-btn code-btn" id="codeBtn" title="插入代码/JSON 块：选中文字则转为代码块；直接粘贴 JSON 会自动美化+高亮">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
         </button>
         <button class="tool-btn reg-btn" id="regBtn" title="注册记录">
-          <span>注册记录</span>
+          <!-- 可见文字只留一个「注」字省工具栏宽度（用户 2026-12-29 要求）；全称靠 title 提示 -->
+          <span>注</span>
           <span class="reg-badge" id="regCount" hidden>0</span>
         </button>
         <!-- 消息箱入口：纯图标（600px 小窗工具栏已无余量，加文字会挤爆）。
@@ -73,6 +74,6 @@
       </div>
     </main>
   </div>
-  <script type="module" src="../pages/main.js?v=0.7.13"></script>
+  <script type="module" src="../pages/main.js?v=0.7.14"></script>
 </body>
 </html>
