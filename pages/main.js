@@ -109,7 +109,7 @@ function cancelNoteGesture() {
   suppressNoteClick = !!notePress;
   endNotePress();
   clearNoteDeleteConfirm();
-  renderList($('search').value);
+  renderList();
 }
 
 function beginNoteLongPress(id, e) {
@@ -125,7 +125,7 @@ function beginNoteLongPress(id, e) {
     clearNoteDeleteConfirm();
     noteDeleteConfirmId = id;
     noteDeleteTimer = setTimeout(cancelNoteGesture, NOTE_DELETE_CONFIRM_MS);
-    renderList($('search').value);
+    renderList();
   }, NOTE_LONG_PRESS_MS);
   notePress = { x: e.clientX, y: e.clientY, timer };
 }
@@ -286,7 +286,9 @@ function relTime(ts) {
   return `${d.getMonth() + 1}-${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function renderList(filter = '') {
+// 搜索框已于 v0.7.15 按用户要求移除（工具栏空间紧张，且左侧单字页签已足够定位）；
+// 本函数不再接收过滤词，只负责排序编号 + 排除隐藏笔记。
+function renderList() {
   // 按创建时间升序编号（由远到近）：最久创建的笔记排第一（编号 1），最新创建的排在末尾。
   // 每条笔记的编号只按创建时间固定——编辑/保存内容不得引起列表重排。
   // 历史事故：此前按 updatedAt 排序 + 每次按键重渲染，正在编辑的笔记会瞬间跳到 1 号位，
@@ -298,13 +300,12 @@ function renderList(filter = '') {
   const notes = Object.values(notesCache).filter((n) => !n.deleted)
     .sort((a, b) => (a.createdAt || a.updatedAt || 0) - (b.createdAt || b.updatedAt || 0)
       || (a.updatedAt || 0) - (b.updatedAt || 0));
-  const f = filter.trim().toLowerCase();
-  // 序号必须先基于「未排除消息箱的完整排序列表」计算，再过滤掉消息箱与搜索不匹配项。
+  // 序号必须先基于「未排除消息箱的完整排序列表」计算，再过滤掉隐藏笔记。
   // 历史事故：先过滤再编号会让普通笔记的创建序号整体偏移，正文与角标对不上。
-  // 消息箱只从 #msgBtn 进入，既不出现在页签列表，也不出现在搜索结果里。
+  // 消息箱只从 #msgBtn 进入，注册记录只从 #regBtn 进入，两者都不出现在页签列表。
   const items = notes
     .map((n, i) => ({ n, index: i }))
-    .filter(({ n }) => !isInboxNote(n) && !isRegNote(n) && (!f || (n.title || '').toLowerCase().includes(f)));
+    .filter(({ n }) => !isInboxNote(n) && !isRegNote(n));
   const list = $('noteList');
   list.innerHTML = '';
   items.forEach(({ n, index }) => {
@@ -328,7 +329,7 @@ function renderList(filter = '') {
       if (noteDeleteConfirmId) clearNoteDeleteConfirm();
       if (currentId === n.id) {
         if (recordsOpen) closeRecords();
-        renderList($('search').value); // 不重载当前笔记，否则会覆盖防抖中的输入
+        renderList(); // 不重载当前笔记，否则会覆盖防抖中的输入
         return;
       }
       void selectNote(n.id);
@@ -368,7 +369,7 @@ async function selectNote(id) {
       if (seq !== selectSeq) return;
     }
   }
-  if (!note) { renderList($('search').value); return; }
+  if (!note) { renderList(); return; }
   currentId = id;
   currentNote = note;
   setEmptyState(false);
@@ -394,7 +395,7 @@ async function selectNote(id) {
     if (seq !== selectSeq) return;
     if (isInboxNote(currentNote)) setInboxView(true);
   }
-  renderList($('search').value);
+  renderList();
 }
 
 function blankNote(now) {
@@ -424,8 +425,7 @@ async function newNote() {
   $('title').value = '';
   editor.load('');
   // 清空搜索词：否则空标题新笔记被过滤掉，目录里看不到当前笔记
-  $('search').value = '';
-  renderList('');
+  renderList();
   $('title').focus();
   // 立即落盘（合并写入：保留其他窗口刚写入的条目）
   notesCache = await writeNotesMerged(notesCache);
@@ -471,7 +471,7 @@ async function deleteNoteById(id) {
     if (notesCache[id] === prev || notesCache[id]?.deleted) notesCache = merged;
   } catch (e) {
     if (resumeDraft && currentId === id) schedulePersist();
-    renderList($('search').value);
+    renderList();
     setStatus('error', '删除失败：' + (e.message || e));
     return false;
   } finally {
@@ -486,11 +486,11 @@ async function deleteNoteById(id) {
       await selectNote((fallback || blank).id);
       if (blank) $('title').focus();
     } catch (e) {
-      renderList($('search').value);
+      renderList();
       setStatus('error', '笔记已删除，切换失败：' + (e.message || e));
     }
   } else {
-    renderList($('search').value);
+    renderList();
   }
   if (settings && settings.ak) {
     try {
@@ -598,7 +598,7 @@ const AUTO_PULL_MIN_GAP = 1500;
 // 菜单手动刷新与切回窗口自动拉取共用，避免手动刷新后编辑区仍是旧正文反盖新版
 async function reloadAfterPull(beforeAt) {
   notesCache = await getNotes();
-  renderList($('search').value);
+  renderList();
   const cur = currentId && notesCache[currentId];
   if (cur && !cur.deleted && cur.updatedAt !== beforeAt) {
     await selectNote(currentId);
@@ -839,12 +839,6 @@ onClick('codeBtn', () => {
 });
 
 onClick('newBtn', () => { if (!deletingNoteId) return newNote(); });
-$('search').addEventListener('input', (e) => {
-  endNotePress();
-  clearNoteDeleteConfirm();
-  renderList(e.target.value);
-});
-
 // 紧急恢复快捷键：界面被异常内容（如外来浮层）卡住点不动时，
 // Ctrl+Shift+Backspace 直接清空当前笔记内容，让窗口立刻恢复可操作
 window.addEventListener('keydown', (e) => {
@@ -861,7 +855,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 窗口标题带版本号（独立大窗的标题栏可直接看到，用于确认是否重新加载）
-document.title = '浏览器笔记 v0.7.14';
+document.title = '浏览器笔记 v0.7.15';
 
 // ===== 图片查看器：点击图片 → 放大查看（Esc / 点击关闭）=====
 // 注意：用 style.display 控制显隐，不可用 hidden 属性——行内 display:flex 会压过 hidden
@@ -1078,7 +1072,7 @@ onClick('menuRefresh', async () => {
     if (settings && settings.ak) {
       try {
         const beforeAt = currentId && notesCache[currentId] ? notesCache[currentId].updatedAt : 0;
-        const st = await pullSync(settings, () => renderList($('search').value));
+        const st = await pullSync(settings, () => renderList());
         // 拉取后重载当前笔记（与自动拉取共用），防旧正文反盖刚拉下的新版
         if (st !== 'error') await reloadAfterPull(beforeAt);
       } catch (e) {
@@ -1806,7 +1800,7 @@ async function doPullInbox() {
     try { await writeInboxState(nextState); }
     catch (e) { showMsgTip('消息已写入笔记，但去重状态保存失败：' + ((e && e.message) || e), true); }
 
-    renderList($('search').value);
+    renderList();
     // 无新内容（也没有重建笔记）时不刷新 updatedAt、不整表写：否则每次空拉取都会把
     // 本机时间顶新，影响切回窗口时的 LWW 拉取与无谓的云端同步
     if (contentChanged && settings && settings.ak) scheduleSync(note.id, settings, setStatus);
@@ -1963,7 +1957,7 @@ async function renderSnapList(s, list) {
         notesCache = await getNotes();
         try { syncInboxNoteId(await readInboxState()); } catch (_) { /* 忽略 */ }
         try { syncRegNoteId(await readRegState()); } catch (_) { /* 忽略 */ }
-        renderList($('search').value);
+        renderList();
         // 回退后同样不得展示消息内容：当前停在消息箱/注册记录隐藏笔记时改选最近编辑的普通笔记，没有则新建空笔记
         const cur = currentId && notesCache[currentId];
         if (cur && !cur.deleted && !isInboxNote(cur) && !isRegNote(cur)) {
@@ -2030,7 +2024,7 @@ onNotesChanged((newVal) => {
           notesCache = merged;
           if (currentId === draftId && merged[draftId]) currentNote = merged[draftId];
           if (settings && settings.ak) scheduleSync(draftId, settings, setStatus);
-          renderList($('search').value);
+          renderList();
         })
         .catch((e) => setStatus('error', '草稿保存失败：' + (e.message || e)));
     } else if (fallback) {
@@ -2060,7 +2054,7 @@ onNotesChanged((newVal) => {
   if (noteDeleteConfirmId && (!notesCache[noteDeleteConfirmId] || notesCache[noteDeleteConfirmId].deleted)) {
     clearNoteDeleteConfirm();
   }
-  renderList($('search').value);
+  renderList();
 });
 
 // 设置页换七牛空间/密钥后，已打开的主窗口必须立刻改用新配置：否则内存里仍是旧
@@ -2131,7 +2125,7 @@ if (chrome.storage && chrome.storage.onChanged) {
       const pulled = await chrome.storage.local.get('lastPullAt');
       pulledOk = !!pulled.lastPullAt;
       if (!pulled.lastPullAt) {
-        const st = await pullSync(settings, () => renderList($('search').value));
+        const st = await pullSync(settings, () => renderList());
         if (st !== 'error') { await markLastPull(settings); pulledOk = true; }
         notesCache = await getNotes();
       }
